@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="cp-tile" x1="0" y1="0" x2="0.7" y2="1">
+      <stop stop-color="#382938"/><stop offset=".5" stop-color="#1d1926"/><stop offset="1" stop-color="#110f1a"/>
+    </linearGradient>
+    <linearGradient id="cp-ribbon" x1=".3" y1="0" x2=".6" y2="1">
+      <stop stop-color="#ffdf76"/><stop offset=".38" stop-color="#ffab27"/><stop offset=".77" stop-color="#ff6726"/><stop offset="1" stop-color="#fd4637"/>
+    </linearGradient>
+    <linearGradient id="cp-core" x1="0" y1="0" x2=".9" y2="1">
+      <stop stop-color="#fff9db"/><stop offset="1" stop-color="#ffb335"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="5" width="246" height="246" rx="58" fill="url(#cp-tile)" stroke="#493342" stroke-width="3"/>
+  <path d="M185 53a94 94 0 1 0 0 150l-27-36a49 49 0 1 1 0-78Z" fill="url(#cp-ribbon)"/>
+  <path d="M41 91a94 94 0 0 1 144-38l-27 36a49 49 0 0 0-69 9Q65 74 41 91Z" fill="url(#cp-core)" opacity=".62"/>
+  <path d="M41 165a94 94 0 0 0 144 38l-27-36a49 49 0 0 1-69-9q-24 24-48 7Z" fill="#ff8832" opacity=".65"/>
+  <g transform="translate(9 0)">
+  <path d="M150 116h-19m19 24h-19M205 116h19m-19 24h19M166 103V88m24 15V88m-24 65v15m24-15v15" stroke="#ffca57" stroke-width="10" stroke-linecap="round"/>
+  <rect x="148" y="98" width="60" height="60" rx="13" fill="url(#cp-core)"/>
+  <rect x="165" y="115" width="26" height="26" rx="5" fill="#221921"/>
+  </g>
+</svg>

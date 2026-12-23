@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+node_modules/
+.DS_Store
+*.log
+*.exe
+*.dll
+*.zip
+desktop/LICENSE.txt
+desktop/NOTICE.txt
+desktop/build/

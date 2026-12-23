@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-23",
+  "usd_per_cu_approx": 0.10,
+  "note": "Colab 计算单元参考费率（CU/小时）。当单台实例在线时自动根据 /tun/m/ccu-info 校准实测费率。",
+  "models": {
+    "CPU": {
+      "category": "cpu",
+      "vram_gb": 0,
+      "vram": "无 GPU",
+      "ram_standard": "~12.7 GB",
+      "ram_high_mem": "~51 GB",
+      "supports_high_mem": true,
+      "rate_standard": 0.07,
+      "rate_high_mem": 0.14,
+      "note": "轻量脚本、数据清洗与调试"
+    },
+    "T4": {
+      "category": "gpu",
+      "vram_gb": 15.0,
+      "vram": "15 GB",
+      "ram_standard": "~12.7 GB",
+      "ram_high_mem": "~51 GB",
+      "supports_high_mem": true,
+      "rate_standard": 1.07,
+      "rate_high_mem": 1.27,
+      "note": "入门 CUDA GPU · 中小模型推理与语音识别"
+    },
+    "L4": {
+      "category": "gpu",
+      "vram_gb": 22.5,
+      "vram": "22.5 GB",
+      "ram_standard": "~53 GB",
+      "ram_high_mem": null,
+      "supports_high_mem": false,
+      "rate_standard": 1.54,
+      "rate_high_mem": null,
+      "note": "高性价比 Ada GPU · 支持 BF16/FP8 · 固定高内存"
+    },
+    "V5E1": {
+      "category": "tpu",
+      "vram_gb": 16.0,
+      "vram": "16 GB HBM",
+      "ram_standard": "~47 GB",
+      "ram_high_mem": null,
+      "supports_high_mem": false,
+      "rate_standard": 2.92,
+      "rate_high_mem": null,
+      "note": "TPU v5e-1 · JAX / PyTorch XLA"
+    },
+    "V6E1": {
+      "category": "tpu",
+      "vram_gb": 32.0,
+      "vram": "32 GB HBM",
+      "ram_standard": "~170 GB",
+      "ram_high_mem": null,
+      "supports_high_mem": false,
+      "rate_standard": 4.08,
+      "rate_high_mem": null,
+      "note": "TPU v6e-1 · 高带宽矩阵加速"
+    },
+    "A100": {
+      "category": "gpu",
+      "vram_gb": 40.0,
+      "vram": "40 / 80 GB",
+      "ram_standard": "~83.5 GB",
+      "ram_high_mem": "~167 GB",
+      "supports_high_mem": true,
+      "rate_standard": 5.30,
+      "rate_high_mem": 6.77,
+      "note": "旗舰训练 GPU · 大模型微调与高吞吐推理"
+    },
+    "G4": {
+      "category": "gpu",
+      "vram_gb": 96.0,
+      "vram": "96 GB (RTX PRO 6000)",
+      "ram_standard": "固定高内存",
+      "ram_high_mem": null,
+      "supports_high_mem": false,
+      "rate_standard": 8.90,
+      "rate_high_mem": null,
+      "note": "工作站级超大显存 GPU · 固定单一规格"
+    },
+    "H100": {
+      "category": "gpu",
+      "vram_gb": 80.0,
+      "vram": "80 GB",
+      "ram_standard": "~167 GB",
+      "ram_high_mem": null,
+      "supports_high_mem": false,
+      "rate_standard": 18.05,
+      "rate_high_mem": null,
+      "note": "超大规模训练与高并发推理 · 固定高内存"
+    }
+  }
+}
