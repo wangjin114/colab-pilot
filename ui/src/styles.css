@@ -380,6 +380,24 @@ html, body {
   background: var(--info-soft);
   border: 1px solid var(--info-border);
 }
+.banner-info .ico, .banner-info .ico-sm { color: var(--accent); }
+.banner-sublist {
+  width: 100%;
+  margin-top: 6px;
+  padding-top: 9px;
+  border-top: 1px solid var(--danger-border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.banner-subrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
 
 /* Surfaces & Layout Grids */
 .grid-2 {

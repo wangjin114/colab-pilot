@@ -31,6 +31,7 @@ export interface OverviewUiState {
   restartingSessions: Record<string, boolean>;
   stoppingEndpoints: Record<string, boolean>;
   confirmStopEndpoint: string | null;
+  confirmStopForce: boolean;
   copiedKey: string | null;
 }
 
@@ -679,16 +680,22 @@ export function renderOverviewTab(snap: Snapshot, ui: OverviewUiState): string {
           const isRestarting = Boolean(ui.restartingSessions[targetKey]);
           const isStopping = Boolean(ui.stoppingEndpoints[a.endpoint]);
           const isConfirmStop = ui.confirmStopEndpoint === a.endpoint;
+          const isForceStop = Boolean(isConfirmStop && ui.confirmStopForce);
           const isCopiedEp = ui.copiedKey === `ep:${a.endpoint}`;
+          const curAccId = cloud.account_id || "";
 
           const idleBadge = wd?.busy
             ? `<span class="pill pill-accent"><span class="pulse-dot"></span>执行中</span>`
             : `<span class="pill ${a.is_idle_alert ? "pill-danger" : "pill-ok"}">${ICONS.shield}<span>空闲 ${wd?.idle_minutes ?? a.idle_minutes ?? 0}m${
-                wd?.auto_stop_enabled ? ` / ${wd.auto_stop_minutes}m 自动停` : ""
+                wd?.auto_stop_enabled
+                  ? ` / ${wd.auto_stop_minutes}m 自动停`
+                  : wd?.managed === false && prefs.idle_auto_stop_minutes > 0
+                  ? " · 外部实例免自动停"
+                  : ""
               }</span></span>`;
 
           return `
-            <div class="runtime-card ${hardwareAccentClass(a.hardware)} ${a.is_idle_alert ? "idle-warn" : ""}">
+            <div class="runtime-card ${hardwareAccentClass(a.hardware)} ${a.is_idle_alert ? "idle-warn" : ""}" id="rt-card-${esc(a.endpoint)}">
               <div class="runtime-top">
                 <div class="flex-row">
                   <span class="hw-badge ${hardwareBadgeClass(a.hardware)}">${esc(a.hardware)}</span>
@@ -711,7 +718,20 @@ export function renderOverviewTab(snap: Snapshot, ui: OverviewUiState): string {
                       ? `<span class="muted" style="font-size:12.5px;">正在停止并释放实例...</span>`
                       : isConfirmStop
                       ? `
-                        <button class="btn btn-danger btn-sm" data-action="rt-stop-confirm" data-endpoint="${esc(a.endpoint)}">${ICONS.stop}<span>确认停机并清除临时文件</span></button>
+                        <button
+                          class="btn btn-danger btn-sm"
+                          data-action="rt-stop-confirm"
+                          data-account="${esc(curAccId)}"
+                          data-endpoint="${esc(a.endpoint)}"
+                          ${isForceStop ? 'data-force="1"' : ""}
+                        >
+                          ${isForceStop ? ICONS.alert : ICONS.stop}
+                          <span>${
+                            isForceStop
+                              ? `强制终止任务并释放 ${esc(a.hardware)} (${esc(a.name)})`
+                              : `确认释放 ${esc(a.hardware)} (${esc(a.name)})`
+                          }</span>
+                        </button>
                         <button class="btn btn-sm" data-action="rt-stop-cancel">取消</button>
                       `
                       : `
@@ -724,7 +744,7 @@ export function renderOverviewTab(snap: Snapshot, ui: OverviewUiState): string {
                           ${ICONS.refresh}<span>${isRestarting ? "重启中..." : "重启内核"}</span>
                         </button>
                         <a class="btn btn-sm" href="${esc(a.web_url)}" target="_blank" rel="noreferrer" data-action="open-external" data-url="${esc(a.web_url)}">${ICONS.external}<span>网页</span></a>
-                        <button class="btn btn-danger btn-sm" data-action="rt-stop-ask" data-endpoint="${esc(a.endpoint)}">${ICONS.stop}<span>停机</span></button>
+                        <button class="btn btn-danger btn-sm" data-action="rt-stop-ask" data-account="${esc(curAccId)}" data-endpoint="${esc(a.endpoint)}">${ICONS.stop}<span>停机</span></button>
                       `
                   }
                 </div>
@@ -740,14 +760,7 @@ export function renderOverviewTab(snap: Snapshot, ui: OverviewUiState): string {
       <div class="panel-head">
         <div class="panel-title">${ICONS.server}<span>运行中的云端实例 (${cloud.assignments.length})</span></div>
         <div class="flex-row">
-          <span class="muted" style="font-size:12.5px;">关闭窗口不会自动停机</span>
-          ${
-            cloud.assignments.length > 1
-              ? ui.confirmStopEndpoint === "all"
-                ? `<button class="btn btn-danger btn-sm" data-action="rt-stop-confirm" data-endpoint="all">确认释放全部 ${cloud.assignments.length} 台</button><button class="btn btn-sm" data-action="rt-stop-cancel">取消</button>`
-                : `<button class="btn btn-danger btn-sm" data-action="rt-stop-ask" data-endpoint="all">${ICONS.stop}<span>全部停机</span></button>`
-              : ""
-          }
+          <span class="muted" style="font-size:12.5px;">逐台确认停机 · 桌面端关窗后转入托盘继续守护托管实例</span>
         </div>
       </div>
       ${runtimesHtml}
@@ -760,7 +773,7 @@ export function renderOverviewTab(snap: Snapshot, ui: OverviewUiState): string {
         ${ICONS.server}
         <span>当前账号没有运行中的云端实例</span>
       </div>
-      <span style="font-size:12.5px;">计费已停止 · 关闭窗口不会自动释放运行中的实例</span>
+      <span style="font-size:12.5px;">计费已停止 · 桌面端关窗后转入后台托盘继续守护</span>
     </div>
   `;
 

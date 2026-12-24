@@ -59,6 +59,9 @@ from settings import (  # noqa: E402
     collect_preferences,
     get_account_bucket,
     get_active_account_id,
+    get_runtime_activities,
+    remove_runtime_activity,
+    runtime_activity_key,
     list_registered_accounts,
     load_settings,
     pricing_cache_path,
@@ -123,8 +126,25 @@ def _invalidate_accounts_cache(account_id: Optional[str] = None) -> None:
             _accounts_cache.clear()
 
 
+def _prune_stale_account_activities(
+    activities: dict[str, Any],
+    account_id: str,
+    live_endpoints: set[str],
+) -> None:
+    norm_aid = (account_id or "").strip().lower() or "default"
+    for rec in activities.values():
+        if not isinstance(rec, dict):
+            continue
+        if (str(rec.get("account_id") or "").strip().lower() or "default") != norm_aid:
+            continue
+        ep = str(rec.get("endpoint") or "").strip()
+        if ep and ep not in live_endpoints:
+            remove_runtime_activity(ep, norm_aid)
+
+
 def _watchdog_list_active_across_accounts() -> list[dict[str, Any]]:
     settings = load_settings()
+    activities = get_runtime_activities(settings)
     registered = list_registered_accounts(settings)
     if not registered:
         creds, _, aid = load_credentials_for_account("")
@@ -133,6 +153,8 @@ def _watchdog_list_active_across_accounts() -> list[dict[str, Any]]:
         eff_aid = aid or "default"
         _, client = create_colab_client(creds)
         by_ep = {s.endpoint: s for s in open_state_store(eff_aid).list().values()}
+        assignments = client.list_assignments()
+        _prune_stale_account_activities(activities, eff_aid, {a.endpoint for a in assignments})
         return [
             {
                 "account_id": eff_aid,
@@ -140,7 +162,8 @@ def _watchdog_list_active_across_accounts() -> list[dict[str, Any]]:
                 "hardware": hardware_label(a.accelerator.value),
                 "last_execution": by_ep[a.endpoint].last_execution if by_ep.get(a.endpoint) else None,
             }
-            for a in client.list_assignments()
+            for a in assignments
+            if activities.get(runtime_activity_key(a.endpoint, eff_aid), {}).get("managed") is True
         ]
     rows: list[dict[str, Any]] = []
     for item in registered:
@@ -151,7 +174,11 @@ def _watchdog_list_active_across_accounts() -> list[dict[str, Any]]:
                 continue
             _, client = create_colab_client(creds)
             by_ep = {s.endpoint: s for s in open_state_store(aid).list().values()}
-            for a in client.list_assignments():
+            assignments = client.list_assignments()
+            _prune_stale_account_activities(activities, aid, {a.endpoint for a in assignments})
+            for a in assignments:
+                if activities.get(runtime_activity_key(a.endpoint, aid), {}).get("managed") is not True:
+                    continue
                 st = by_ep.get(a.endpoint)
                 rows.append(
                     {
@@ -164,6 +191,21 @@ def _watchdog_list_active_across_accounts() -> list[dict[str, Any]]:
         except Exception:
             continue
     return rows
+
+
+def has_guarded_active_runtimes() -> bool:
+    """Return True when the idle auto-stop watchdog still has managed cloud VMs to protect."""
+    settings = load_settings()
+    prefs = collect_preferences(settings)
+    if int(prefs.get("idle_auto_stop_minutes") or 0) <= 0:
+        return False
+    activities = get_runtime_activities(settings)
+    if not any(isinstance(v, dict) and v.get("managed") is True for v in activities.values()):
+        return False
+    try:
+        return len(_watchdog_list_active_across_accounts()) > 0
+    except Exception:
+        return False
 
 
 def _watchdog_stop_endpoint(endpoint: str, account_id: str) -> Any:
@@ -216,8 +258,8 @@ def _central_failover_resolver(
         cloud_connected=bool(cloud.get("authenticated")),
         balance_cu=(cloud.get("usage") or {}).get("balance"),
         preferences=prefs,
-        accounts_pool=(accounts_ov or {}).get("items") or [],
-        preferred_account="",
+        accounts_pool=[a for a in (accounts_ov or {}).get("items", []) if a.get("account_id") == cloud.get("account_id")],
+        preferred_account=cloud.get("account_id") or "",
         estimated_vram_gb=req_vram,
         estimated_minutes=estimated_minutes,
         high_mem=high_mem,
@@ -270,6 +312,7 @@ job_manager = ConsoleJobManager(
     manager=colab_manager,
     executor=cloud_executor,
     on_finished=_on_console_job_finished,
+    persist=True,
 )
 
 
@@ -489,6 +532,17 @@ def collect_cloud_and_accounts(
             "assignments_count": s.get("assignments_count") or 0,
             "burn_rate": s.get("burn_rate") or 0.0,
             "hardwares": [a.get("hardware", "CPU") for a in (s.get("assignments") or [])],
+            "assignments": [
+                {
+                    "endpoint": str(a.get("endpoint") or ""),
+                    "name": str(a.get("name") or a.get("endpoint") or ""),
+                    "hardware": str(a.get("hardware") or "CPU"),
+                    "shape": str(a.get("shape") or "Standard"),
+                    "kernel_status": str(a.get("kernel_status") or "ready"),
+                }
+                for a in (s.get("assignments") or [])
+                if a.get("endpoint")
+            ],
         }
         for s in other_summaries
         if (s.get("assignments_count") or 0) > 0 or (s.get("burn_rate") or 0.0) > 0.0
@@ -558,12 +612,13 @@ def collect_snapshot(
         "update": update_info,
         "watchdog_events": settings.get("watchdog_events") or [],
         "console_history": settings.get("console_history") or [],
+        "active_console_job": job_manager.get_recoverable_job_view(),
         "notice": grant_notice,
     }
 
 
 def format_snapshot_summary(snap: dict[str, Any]) -> str:
-    lines: list[str] = [f"ColabPilot · 云算领航 v{snap.get('version', '1.1.0')}"]
+    lines: list[str] = [f"ColabPilot · 云算领航 v{snap.get('version', '1.1.1')}"]
     loc = snap.get("local") or {}
     p = loc.get("primary")
     py_env = loc.get("python_env") or {}
@@ -703,6 +758,7 @@ def _do_create_runtime(args: dict[str, Any]) -> dict[str, Any]:
 
     _invalidate_accounts_cache(cloud.get("account_id"))
     aid = cloud.get("account_id") or "default"
+    account = aid if aid != "default" else account
     failover_info: Optional[dict[str, Any]] = None
     try:
         s = colab_manager.create_runtime(
@@ -735,11 +791,11 @@ def _do_create_runtime(args: dict[str, Any]) -> dict[str, Any]:
             if high_mem and not c_hm:
                 continue
             c_aid = c_acc or aid
-            if (c_aid, c_hw, c_hm) in tried:
+            if c_aid != aid or (c_aid, c_hw, c_hm) in tried:
                 continue
             tried.add((c_aid, c_hw, c_hm))
             c_ok, c_gate = _central_budget_gate_checker(
-                c_hw, c_hm, float(est_min) if est_min is not None else 15.0, confirmed and c_hw == acc, c_acc
+                c_hw, c_hm, float(est_min) if est_min is not None else 15.0, False, c_acc
             )
             if not c_ok:
                 continue
@@ -1141,6 +1197,10 @@ def _do_console_job(args: dict[str, Any]) -> dict[str, Any]:
         return job_manager.get_job_view(str(args.get("job_id") or ""))
     if action == "interrupt":
         return job_manager.interrupt_job(str(args.get("job_id") or ""))
+    if action == "active":
+        return {"ok": True, "status": "ok", "job": job_manager.get_recoverable_job_view()}
+    if action == "dismiss":
+        return job_manager.dismiss_job(str(args.get("job_id") or ""))
     raise ValueError(f"未知的控制台任务操作：{action}")
 
 
@@ -1157,8 +1217,16 @@ def _dispatch_web_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "create_colab_runtime":
         return _do_create_runtime(args)
     if name == "stop_colab_runtime":
-        acc = str(args.get("account") or "")
-        res = colab_manager.stop_runtime(str(args.get("endpoint_or_name") or ""), account=acc)
+        acc = str(args.get("account") or "").strip()
+        endpoint = str(args.get("endpoint_or_name") or "").strip()
+        if not acc or not endpoint or endpoint.lower() == "all":
+            raise ValueError("面板停机需要具体账号和实例")
+        res = colab_manager.stop_runtime(
+            endpoint,
+            account=acc,
+            guarded=True,
+            force=bool(args.get("force", False)),
+        )
         _invalidate_accounts_cache()
         return {"ok": True, **res, "snapshot": collect_snapshot()}
     if name == "restart_colab_kernel":
@@ -1181,6 +1249,7 @@ def _dispatch_web_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 remote_path=str(args.get("remote_path") or ""),
                 use_gitignore=bool(args.get("use_gitignore", True)),
                 incremental=bool(args.get("incremental", True)),
+                auto_create=False,
                 delete_extraneous=bool(args.get("delete_extraneous", False)),
                 confirmed=bool(args.get("confirmed", False)),
                 session=str(args.get("session") or ""),
@@ -1194,6 +1263,7 @@ def _dispatch_web_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             local_path=str(args.get("local_path") or ""),
             session=str(args.get("session") or ""),
             account=str(args.get("account") or ""),
+            overwrite=bool(args.get("overwrite", False)),
         )
     if name == "colab_delete_file":
         return cloud_sync.delete_file(str(args.get("remote_path") or ""), str(args.get("session") or ""), str(args.get("account") or ""))
@@ -1439,9 +1509,20 @@ async def interrupt_colab_kernel(session: str = "", account: str = "") -> types.
     description="关闭并释放指定 Colab 实例（传空字符串或 'all' 释放当前账号下全部实例），立即停止计算单元计费并返回最新余额与消耗速率。",
     meta=MODEL_AND_APP_META,
 )
-async def stop_colab_runtime(endpoint_or_name: str = "", account: str = "") -> types.CallToolResult:
+async def stop_colab_runtime(
+    endpoint_or_name: str = "",
+    account: str = "",
+    guarded: bool = False,
+    force: bool = False,
+) -> types.CallToolResult:
     try:
-        res = await asyncio.to_thread(colab_manager.stop_runtime, endpoint_or_name, account)
+        res = await asyncio.to_thread(
+            colab_manager.stop_runtime,
+            endpoint_or_name,
+            account,
+            guarded=guarded,
+            force=force,
+        )
         _invalidate_accounts_cache()
         cloud, _, _ = await asyncio.to_thread(collect_cloud_and_accounts, False, account, False)
         usage = cloud.get("usage") or {}
@@ -1904,9 +1985,17 @@ async def colab_download_file(
     local_path: str = "",
     session: str = "",
     account: str = "",
+    overwrite: bool = False,
 ) -> types.CallToolResult:
     try:
-        res = await asyncio.to_thread(cloud_sync.download_file, remote_path, local_path, session, account)
+        res = await asyncio.to_thread(
+            cloud_sync.download_file,
+            remote_path,
+            local_path,
+            session,
+            account,
+            overwrite,
+        )
         return _ok_result(f"已下载 {res['remote_path']} -> {res['local_path']} ({res['size_bytes']} B)", res)
     except Exception as exc:
         return _err_result(f"下载失败：{exc}")
@@ -2021,7 +2110,7 @@ async def app_colab_auth(
     meta=APP_ONLY_META,
 )
 async def app_console_job(
-    action: Literal["start", "poll", "interrupt"],
+    action: Literal["start", "poll", "interrupt", "active", "dismiss"],
     code: str = "",
     job_id: str = "",
     target: str = "colab",
@@ -2104,6 +2193,12 @@ def main() -> None:
                 raise RuntimeError("无法打开默认浏览器")
             while web_bridge.idle_seconds() < 300 or job_manager.has_running_jobs():
                 time.sleep(5)
+            web_bridge.shutdown()
+            linger_deadline = time.monotonic() + 14400.0
+            while time.monotonic() < linger_deadline and (
+                job_manager.has_running_jobs() or has_guarded_active_runtimes()
+            ):
+                time.sleep(10)
         else:
             mcp.run(transport="stdio")
     finally:

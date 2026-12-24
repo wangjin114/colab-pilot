@@ -2,7 +2,7 @@
   "name": "colab-pilot",
   "displayName": "ColabPilot · 云算领航",
   "description": "面向 T3 Code 与 Antigravity 的本机 RTX + Google Colab 多账号混合算力领航台：自动选卡路由、多账号防忘关机、90 天过期追踪、双级自动停机看门狗、流式直连控制台与云端文件同步。",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "homepage": "https://github.com/wangjin114/colab-pilot",
   "repository": "https://github.com/wangjin114/colab-pilot",
   "license": "MIT",

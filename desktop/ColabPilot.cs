@@ -12,7 +12,7 @@ using Microsoft.Web.WebView2.Core;
 
 [assembly: AssemblyTitle("ColabPilot")]
 [assembly: AssemblyProduct("ColabPilot")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
 
 sealed partial class Pilot : Form
 {
@@ -22,6 +22,13 @@ sealed partial class Pilot : Form
         Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
         Text = "ColabPilot   正在连接本机工作台…", ForeColor = Color.WhiteSmoke
     };
+#if !CHECK
+    readonly NotifyIcon tray = new NotifyIcon();
+    readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
+    bool trayHintShown;
+    bool exiting;
+#endif
+    RegisteredWaitHandle wakeHandle;
     bool started;
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd, int cmd);
@@ -31,11 +38,14 @@ sealed partial class Pilot : Form
     [STAThread]
     static int Main()
     {
+        var exeName = Path.GetFileName(Application.ExecutablePath);
         bool first;
-        using (var mutex = new Mutex(true, @"Local\ColabPilot." + Path.GetFileName(Application.ExecutablePath), out first))
+        using (var mutex = new Mutex(true, @"Local\ColabPilot." + exeName, out first))
+        using (var wake = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\ColabPilot.Wake." + exeName))
         {
             if (!first)
             {
+                wake.Set();
                 var self = Process.GetCurrentProcess();
                 foreach (var other in Process.GetProcessesByName(self.ProcessName))
                 {
@@ -51,12 +61,12 @@ sealed partial class Pilot : Form
             SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            using (var window = new Pilot()) Application.Run(window);
+            using (var window = new Pilot(wake)) Application.Run(window);
             return Environment.ExitCode;
         }
     }
 
-    Pilot()
+    Pilot(EventWaitHandle wake)
     {
         Text = "ColabPilot · 云算领航";
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -70,9 +80,35 @@ sealed partial class Pilot : Form
         Controls.Add(web);
         Controls.Add(status);
         status.BringToFront();
+        wakeHandle = ThreadPool.RegisterWaitForSingleObject(
+            wake,
+            delegate {
+                if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)RestoreWindow);
+            },
+            null,
+            -1,
+            false
+        );
+#if !CHECK
+        trayMenu.Items.Add("打开 ColabPilot 工作台", null, delegate { RestoreWindow(); });
+        trayMenu.Items.Add(new ToolStripSeparator());
+        trayMenu.Items.Add("退出 ColabPilot", null, delegate { RequestExit(); });
+        tray.Icon = Icon;
+        tray.Text = "ColabPilot · 云算领航";
+        tray.ContextMenuStrip = trayMenu;
+        tray.Visible = true;
+        tray.DoubleClick += delegate { RestoreWindow(); };
+        FormClosing += OnWindowClosing;
+#endif
         Shown += LoadPanel;
         FormClosed += delegate {
-            if (started) host.StandardInput.Close();
+            if (wakeHandle != null) wakeHandle.Unregister(null);
+#if !CHECK
+            tray.Visible = false;
+            tray.Dispose();
+            trayMenu.Dispose();
+#endif
+            try { if (started && !host.HasExited) host.StandardInput.Close(); } catch { }
             host.Dispose();
         };
 #if CHECK
@@ -81,6 +117,78 @@ sealed partial class Pilot : Form
         Environment.ExitCode = 9;
 #endif
     }
+
+    void RestoreWindow()
+    {
+        if (IsDisposed) return;
+        ShowInTaskbar = true;
+        Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        Activate();
+        SetForegroundWindow(Handle);
+    }
+
+#if !CHECK
+    void OnWindowClosing(object sender, FormClosingEventArgs e)
+    {
+        if (!exiting && e.CloseReason == CloseReason.UserClosing && started && !host.HasExited && Environment.ExitCode == 0)
+        {
+            e.Cancel = true;
+            Hide();
+            if (!trayHintShown)
+            {
+                trayHintShown = true;
+                tray.ShowBalloonTip(
+                    3500,
+                    "ColabPilot 已转入系统托盘",
+                    "后台闲置看门狗与运行中任务继续保持守护。双击托盘图标或桌面快捷方式可重新打开窗口。",
+                    ToolTipIcon.Info
+                );
+            }
+        }
+    }
+
+    async void RequestExit()
+    {
+        if (exiting || IsDisposed) return;
+        bool hasActiveWork = false;
+        try
+        {
+            if (web.CoreWebView2 != null)
+            {
+                var probe = web.CoreWebView2.ExecuteScriptAsync(
+                    "Boolean(window.__CPILOT_GUARD_STATE__ && " +
+                    "(window.__CPILOT_GUARD_STATE__.activeVms > 0 || " +
+                    "window.__CPILOT_GUARD_STATE__.burnRate > 0 || " +
+                    "window.__CPILOT_GUARD_STATE__.jobRunning))"
+                );
+                if (await Task.WhenAny(probe, Task.Delay(800)) == probe && (await probe) == "true")
+                {
+                    hasActiveWork = true;
+                }
+            }
+        }
+        catch { }
+
+        if (hasActiveWork)
+        {
+            RestoreWindow();
+            var choice = MessageBox.Show(
+                this,
+                "检测到当前仍有云端计费实例或正在运行的控制台任务。\n\n" +
+                "退出窗口后，后台闲置看门狗仍会继续守护由 ColabPilot 创建的实例；外部手动开启的实例不会自动停机。\n\n" +
+                "确定要退出 ColabPilot 窗口吗？",
+                Text,
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2
+            );
+            if (choice != DialogResult.Yes) return;
+        }
+        exiting = true;
+        Close();
+    }
+#endif
 
     async void LoadPanel(object sender, EventArgs ev)
     {

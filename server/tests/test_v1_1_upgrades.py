@@ -264,7 +264,7 @@ async def test_unified_budget_gate_blocks_install_and_upload_and_429_failover(
     assert blk_up.structured_content["requires_confirmation"] is True
     assert allocations == []
 
-    # 3. 429 capacity error on acc1 T4 automatically fails over to acc2 T4 without hitting gated A100!
+    # 3. Capacity fallback must stay on the original account even when a second T4 is available.
     ready = []
     s_fo, was_created, used_aid = server.colab_manager.resolve_or_create_session(
         on_session_ready=lambda *args: ready.append(args),
@@ -273,11 +273,14 @@ async def test_unified_budget_gate_blocks_install_and_upload_and_429_failover(
         confirmed=False,
     )
     assert was_created is True
-    assert used_aid == "acc2@test.com"
-    assert s_fo.accelerator == "T4"
+    assert used_aid == "acc1@test.com"
+    assert s_fo.accelerator == "L4"
     assert ready == [(s_fo, True, used_aid)]
     assert server.colab_manager.last_failover_info is not None
-    assert server.colab_manager.last_failover_info["to_account"] == "acc2@test.com"
+    assert server.colab_manager.last_failover_info["to_account"] == used_aid
+    monkeypatch.setattr(server.colab_manager, "get_web_url", lambda *a, **kw: {"web_url": ""})
+    server._do_create_runtime({"account": used_aid, "accelerator": "T4", "confirmed": True})
+    assert allocations == [(used_aid, "T4"), (used_aid, "L4")] * 2
 
 
 def test_dead_kernel_self_healing_requirements_upload_and_pre_stop_artifact_pull(
@@ -420,6 +423,8 @@ def test_chunked_upload_incremental_sync_and_zip_slip_defense(
     assert s1["unchanged_files"] == 0
     remote_exists[0] = True
 
+    remote_hashes = {p.name: sync._sha256_file(p) for p in ws.iterdir()}
+    monkeypatch.setattr(fs, "_remote_hashes", lambda *a: remote_hashes, raising=False)
     # Second sync without edits: 0 files uploaded, 2 unchanged!
     recorded_chunks.clear()
     s2 = fs.upload_file(local_path=str(ws), remote_path="/content/my_repo", incremental=True)
@@ -433,6 +438,13 @@ def test_chunked_upload_incremental_sync_and_zip_slip_defense(
     s3 = fs.upload_file(local_path=str(ws), remote_path="/content/my_repo", incremental=True)
     assert s3["uploaded_files"] == 1
     assert s3["unchanged_files"] == 1
+    remote_hashes.pop("a.py")
+    remote_hashes["b.py"] = sync._sha256_file(ws / "b.py")
+    s4 = fs.upload_file(local_path=str(ws), remote_path="/content/my_repo")
+    assert s4["uploaded_files"] == 1
+    assert s4["unchanged_files"] == 1
+    s5 = fs.upload_file(local_path=str(ws), remote_path="/content/my_repo", extra_excludes=["b.py"], delete_extraneous=True)
+    assert not s5.get("deleted_files")
 
 
 def test_cross_account_pool_joint_router_and_hardened_web_bridge_and_updates(isolated_env: Path):
@@ -521,7 +533,7 @@ def test_cross_account_pool_joint_router_and_hardened_web_bridge_and_updates(iso
     settings_mod.update_settings(lambda s: s["preferences"].update(auto_check_updates=False))
     upd_info = updates.collect_update_info(settings_mod.load_settings(), force_check=False)
     assert upd_info["configured"] is True
-    assert upd_info["current_version"] == "1.1.0"
+    assert upd_info["current_version"] == "1.1.1"
 
 
 def test_watchdog_uncertain_or_new_activity_never_stops(isolated_env):
@@ -617,3 +629,210 @@ def test_high_ram_request_does_not_reuse_standard_vm(isolated_env, monkeypatch):
     monkeypatch.setattr(mgr, "sync_sessions", lambda **kw: ({"t4": standard}, [], "acc"))
     with pytest.raises(RuntimeError, match="auto_create=False"):
         mgr.resolve_or_create_session(accelerator="T4", high_mem=True, auto_create=False)
+
+def test_pull_preserves_older_results(isolated_env, tmp_path, monkeypatch):
+    mgr = colab_client.ColabManager()
+    sess = _make_session()
+    monkeypatch.setattr(mgr, "resolve_existing_session", lambda **kw: (sess, "test"))
+    fs = sync.CloudFileSync(mgr, executor.CloudExecutor(mgr))
+    def download(remote_path, local_path, **kw):
+        dest = Path(local_path) / Path(remote_path).name
+        dest.write_bytes(b"new")
+        return {"local_path": str(dest)}
+    monkeypatch.setattr(fs, "download_file", download)
+    old = tmp_path / "model.pt"
+    old.write_bytes(b"old")
+    results = [fs.pull_artifacts(["/content/model.pt"], str(tmp_path), sess.name, "test") for _ in range(2)]
+    assert old.read_bytes() == b"old"
+    assert len({r["local_dir"] for r in results}) == 2
+    assert all((Path(r["local_dir"]) / "model.pt").read_bytes() == b"new" for r in results)
+
+
+def test_web_stop_rejects_ambiguous_targets(isolated_env, monkeypatch):
+    monkeypatch.setattr(server.colab_manager, "stop_runtime", lambda *a, **kw: pytest.fail("unsafe stop"))
+    for key in ("", "all", "ALL", "  "):
+        with pytest.raises(ValueError):
+            server._dispatch_web_tool("stop_colab_runtime", {"account": "a", "endpoint_or_name": key})
+
+
+def test_guarded_stop_protects_busy_or_unprobed_vm_until_forced(isolated_env, monkeypatch):
+    from types import SimpleNamespace
+    from colab_cli.client import Accelerator
+
+    mgr = colab_client.ColabManager()
+    sess = _make_session(name="l4-busy", endpoint="m-s-busy1", accelerator="L4")
+    unassigned: list[str] = []
+
+    class FakeClient:
+        def unassign(self, ep: str) -> None:
+            unassigned.append(ep)
+
+    assignment = SimpleNamespace(endpoint="m-s-busy1", accelerator=Accelerator.L4)
+    monkeypatch.setattr(mgr, "require_client", lambda account="": (FakeClient(), None, "acc@test.com"))
+    monkeypatch.setattr(mgr, "sync_sessions", lambda **kw: ({"l4-busy": sess}, [assignment], "acc@test.com"))
+
+    with pytest.raises(ValueError):
+        mgr.stop_runtime("m-s-busy1", account="", guarded=True)
+    with pytest.raises(ValueError):
+        mgr.stop_runtime("m-s-busy1", account="other@test.com", guarded=True)
+
+    # Busy kernel blocks normal guarded stop
+    monkeypatch.setattr(mgr, "is_kernel_busy_remote", lambda ep, scope="": True)
+    with pytest.raises(RuntimeError, match="仍在执行任务"):
+        mgr.stop_runtime("m-s-busy1", account="ACC@test.com", guarded=True, force=False)
+    assert unassigned == []
+
+    # Unreachable kernel proxy also blocks normal guarded stop, but force=True releases billing
+    def broken_probe(ep: str, scope: str = "") -> bool:
+        raise RuntimeError("proxy 502")
+
+    monkeypatch.setattr(mgr, "is_kernel_busy_remote", broken_probe)
+    with pytest.raises(RuntimeError, match="强制停机"):
+        mgr.stop_runtime("m-s-busy1", account="acc@test.com", guarded=True, force=False)
+    assert unassigned == []
+
+    forced = mgr.stop_runtime("m-s-busy1", account="ACC@test.com", guarded=True, force=True)
+    assert forced["count"] == 1
+    assert unassigned == ["m-s-busy1"]
+
+
+def test_manual_download_auto_renames_without_overwriting_history(isolated_env, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    mgr = colab_client.ColabManager()
+    sess = _make_session()
+    monkeypatch.setattr(mgr, "resolve_existing_session", lambda **kw: (sess, "acc@test.com"))
+    monkeypatch.setattr(mgr, "refresh_token_if_needed", lambda s, account="": (s, "acc@test.com"))
+    fs = sync.CloudFileSync(mgr, executor.CloudExecutor(mgr))
+
+    payload = b"fresh-checkpoint"
+    b64 = base64.b64encode(payload).decode("ascii")
+    fake_resp = SimpleNamespace(
+        ok=True,
+        status_code=200,
+        text="",
+        json=lambda: {"type": "file", "size": len(payload), "format": "base64", "content": b64},
+    )
+    monkeypatch.setattr(sync.requests, "get", lambda *a, **kw: fake_resp)
+
+    existing = tmp_path / "model.pt"
+    existing.write_bytes(b"precious-old")
+
+    r1 = fs.download_file("/content/model.pt", str(tmp_path))
+    r2 = fs.download_file("/content/model.pt", str(tmp_path))
+    assert existing.read_bytes() == b"precious-old"
+    assert r1["renamed"] is True and Path(r1["local_path"]).name == "model (1).pt"
+    assert r2["renamed"] is True and Path(r2["local_path"]).name == "model (2).pt"
+    assert Path(r1["local_path"]).read_bytes() == payload
+    assert Path(r2["local_path"]).read_bytes() == payload
+
+
+def test_external_unmanaged_runtime_not_auto_stopped_and_stale_managed_pruned(isolated_env, monkeypatch):
+    from types import SimpleNamespace
+    from colab_cli.client import Accelerator
+
+    settings_mod.update_settings(
+        lambda s: (
+            settings_mod.ensure_account_entry(s, "acc@test.com", email="acc@test.com"),
+            s.__setitem__("active_account", "acc@test.com"),
+        )
+    )
+    settings_mod.record_runtime_activity("ep-managed", "acc@test.com", managed=True, now_ts=100.0)
+
+    live_assignments = [
+        SimpleNamespace(endpoint="ep-managed", accelerator=Accelerator.T4),
+        SimpleNamespace(endpoint="ep-external", accelerator=Accelerator.L4),
+    ]
+    monkeypatch.setattr(server, "load_credentials_for_account", lambda aid="": (object(), None, "acc@test.com"))
+    monkeypatch.setattr(
+        server,
+        "create_colab_client",
+        lambda creds: (None, SimpleNamespace(list_assignments=lambda: list(live_assignments))),
+    )
+
+    guarded_rows = server._watchdog_list_active_across_accounts()
+    assert [r["endpoint"] for r in guarded_rows] == ["ep-managed"]
+    assert server.has_guarded_active_runtimes() is True
+
+    alerts = server.watchdog.evaluate_alerts(
+        [
+            {"endpoint": "ep-managed", "name": "t4-1", "hardware": "T4"},
+            {"endpoint": "ep-external", "name": "ext-1", "hardware": "L4"},
+        ],
+        balance_cu=100.0,
+        account_id="acc@test.com",
+    )
+    assert alerts is not None
+
+    # Once managed endpoint disappears on Colab, stale activity record is pruned and host no longer lingers
+    live_assignments.pop(0)
+    assert server._watchdog_list_active_across_accounts() == []
+    assert server.has_guarded_active_runtimes() is False
+
+
+def test_console_job_live_recovery_post_restart_checkpoint_and_dismiss(isolated_env):
+    from console_jobs import ConsoleJobManager
+
+    mgr = colab_client.ColabManager()
+    jm = ConsoleJobManager(manager=mgr, executor=executor.CloudExecutor(mgr), persist=True)
+    started = jm.start_job(
+        code="import time\nprint('RECOVER_LIVE', flush=True)\ntime.sleep(0.6)\nprint('DONE_OK', flush=True)",
+        target="local",
+        session="test_v11",
+    )
+    jid = started["job_id"]
+    deadline = time.time() + 5.0
+    live_rec = None
+    while time.time() < deadline:
+        cand = jm.get_recoverable_job_view()
+        if cand and "RECOVER_LIVE" in (cand.get("execution", {}).get("stdout") or ""):
+            live_rec = cand
+            break
+        time.sleep(0.08)
+    assert live_rec is not None
+    assert live_rec["job_id"] == jid
+    assert live_rec["recovered"] is True
+    assert "RECOVER_LIVE" in live_rec["code"]
+
+    # Wait for finish and dismiss
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        v = jm.get_job_view(jid)
+        if v["finished"]:
+            break
+        time.sleep(0.1)
+    jm.dismiss_job(jid)
+    assert jm.get_recoverable_job_view() is None
+
+    # Simulate an interrupted job left on disk by a dead previous server PID
+    ckpt = isolated_env / "console_job_checkpoint.json"
+    settings_mod.atomic_write_json(
+        ckpt,
+        {
+            "pid": -99999,
+            "saved_at_epoch": time.time(),
+            "dismissed": False,
+            "ok": True,
+            "job_id": "deadpid123",
+            "code": "train_model()",
+            "target": "colab",
+            "account": "acc@test.com",
+            "status": "running",
+            "finished": False,
+            "interrupt_requested": False,
+            "elapsed_seconds": 42.5,
+            "error": None,
+            "execution": {"stdout": "epoch 3/10\n", "stderr": "", "errors": []},
+        },
+    )
+    jm2 = ConsoleJobManager(manager=mgr, executor=executor.CloudExecutor(mgr), persist=True)
+    restarted_rec = jm2.get_recoverable_job_view()
+    assert restarted_rec is not None
+    assert restarted_rec["job_id"] == "deadpid123"
+    assert restarted_rec["status"] == "interrupted"
+    assert restarted_rec["finished"] is True
+    assert restarted_rec["recovered_after_restart"] is True
+    assert restarted_rec["code"] == "train_model()"
+    assert "epoch 3/10" in restarted_rec["execution"]["stdout"]
+    jm2.dismiss_job("deadpid123")
+    assert jm2.get_recoverable_job_view() is None

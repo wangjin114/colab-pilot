@@ -20,6 +20,12 @@ def main():
         sys.stdin.readline()
         while server.job_manager.has_running_jobs() or server.web_bridge.idle_seconds() == 0:
             time.sleep(1)
+        server.web_bridge.shutdown()
+        linger_deadline = time.monotonic() + 14400.0
+        while time.monotonic() < linger_deadline and (
+            server.job_manager.has_running_jobs() or server.has_guarded_active_runtimes()
+        ):
+            time.sleep(5)
     finally:
         server.watchdog.stop()
         server.web_bridge.shutdown()

@@ -119,6 +119,7 @@ export interface AssignmentItem {
     busy: boolean;
     idle_minutes: number;
     alert_minutes: number;
+    managed?: boolean;
     auto_stop_enabled: boolean;
     auto_stop_minutes: number;
     remaining_minutes: number | null;
@@ -189,6 +190,14 @@ export interface AccountSummary {
   error?: string | null;
 }
 
+export interface OtherAccountAssignment {
+  endpoint: string;
+  name: string;
+  hardware: string;
+  shape: string;
+  kernel_status?: string;
+}
+
 export interface AccountsOverview {
   active_account: string | null;
   total_accounts: number;
@@ -200,6 +209,7 @@ export interface AccountsOverview {
     assignments_count: number;
     burn_rate: number;
     hardwares: string[];
+    assignments?: OtherAccountAssignment[];
   }>;
 }
 
@@ -233,6 +243,26 @@ export interface UpdateInfo {
   repo_url: string;
   error: string | null;
   configured?: boolean;
+}
+
+export interface RecoverableConsoleJob {
+  ok: boolean;
+  job_id: string;
+  code?: string;
+  started_at?: string;
+  target: "local" | "colab";
+  account?: string;
+  high_mem?: boolean;
+  auto_stop?: boolean;
+  pull_artifacts?: string[];
+  status: string;
+  finished: boolean;
+  interrupt_requested: boolean;
+  elapsed_seconds: number;
+  error?: string | null;
+  execution?: any;
+  recovered?: boolean;
+  recovered_after_restart?: boolean;
 }
 
 export interface Snapshot {
@@ -269,6 +299,7 @@ export interface Snapshot {
     ok: boolean;
     elapsed_seconds: number;
   }>;
+  active_console_job?: RecoverableConsoleJob | null;
   notice?: string | null;
 }
 

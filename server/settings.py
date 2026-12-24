@@ -19,7 +19,8 @@ SERVER_DIR = Path(__file__).resolve().parent
 PLUGIN_ROOT = SERVER_DIR.parent
 DEFAULT_DATA_DIR = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "colab-pilot"
 
-_data_dir: Path = DEFAULT_DATA_DIR
+_env_data_dir = os.environ.get("COLAB_PILOT_DATA_DIR", "").strip()
+_data_dir: Path = Path(_env_data_dir) if _env_data_dir else DEFAULT_DATA_DIR
 _lock = threading.RLock()
 T = TypeVar("T")
 
@@ -385,6 +386,7 @@ def record_runtime_activity(
     endpoint: str,
     account_id: Optional[str] = None,
     *,
+    managed: Optional[bool] = None,
     busy: Optional[bool] = None,
     label: Optional[str] = None,
     now_ts: Optional[float] = None,
@@ -405,6 +407,8 @@ def record_runtime_activity(
         rec["account_id"] = aid
         rec["endpoint"] = ep
         rec["last_active_ts"] = max(ts, rec.get("last_active_ts", ts))
+        if managed is not None:
+            rec["managed"] = managed
         if busy is True:
             rec["busy"] = True
             rec["busy_pid"] = eff_pid

@@ -6,6 +6,7 @@ import base64
 import hashlib
 import inspect
 import json
+import os
 import tempfile
 import uuid
 import zipfile
@@ -291,14 +292,38 @@ class CloudFileSync:
                     )
         return file_size
 
-    def _remote_path_exists(self, url_base: str, token: str, remote_path: str) -> bool:
-        api_path = remote_path.lstrip("/")
-        endpoint = urljoin(url_base.rstrip("/") + "/", f"api/contents/{quote(api_path, safe='/')}")
-        try:
-            resp = requests.get(endpoint, headers=_contents_headers(token), params={"content": "0"}, timeout=30.0)
-            return bool(resp.ok)
-        except requests.RequestException:
-            return False
+    def _remote_hashes(self, session: str, account: str, directory: str, names: list[str]) -> dict[str, str]:
+        """Read bounded batches in the selected kernel, without changing notebook globals."""
+        hashes = {}
+        for start in range(0, len(names), 64):
+            batch = names[start:start + 64]
+            script = f"""import hashlib, json, os
+root = os.path.realpath({directory!r})
+result = []
+for name in {batch!r}:
+    path = os.path.abspath(os.path.join(root, name))
+    if os.path.commonpath([root, path]) != root or os.path.realpath(path) != path:
+        raise ValueError('unsafe sync path')
+    if not os.path.exists(path):
+        result.append(None)
+    else:
+        h = hashlib.sha256()
+        with open(path, 'rb') as src:
+            for block in iter(lambda: src.read(1048576), b''):
+                h.update(block)
+        result.append(h.hexdigest())
+print('__CP_HASH__' + json.dumps(result))"""
+            ex = self.executor.run_code(code=f"exec({script!r}, {{}})", session=session, account=account,
+                                        auto_create=False, include_image_preview=False)
+            lines = str(ex.get("stdout") or "").splitlines()
+            line = next((v for v in lines if v.startswith("__CP_HASH__")), "")
+            if not ex.get("ok") or not line:
+                raise RuntimeError("远端文件校验失败，已取消同步，请检查实例后重试")
+            values = json.loads(line.removeprefix("__CP_HASH__"))
+            if not isinstance(values, list) or len(values) != len(batch):
+                raise ValueError("远端校验清单不完整")
+            hashes.update((key, digest) for key, digest in zip(batch, values) if digest is not None)
+        return hashes
 
     def _ensure_remote_dir(self, session_name: str, remote_dir: str, account: str = "") -> None:
         if remote_dir in {"", "/", "/content"}:
@@ -588,7 +613,7 @@ class CloudFileSync:
             if manifest_file.exists():
                 try:
                     raw_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-                    if isinstance(raw_manifest, dict):
+                    if isinstance(raw_manifest, dict) and raw_manifest.get("local_dir") == str(src):
                         cand = raw_manifest.get("files") if isinstance(raw_manifest.get("files"), dict) else raw_manifest
                         if isinstance(cand, dict):
                             prev_files = {str(k): v for k, v in cand.items() if isinstance(v, dict)}
@@ -600,16 +625,7 @@ class CloudFileSync:
             for f in files:
                 rel = f.relative_to(src).as_posix()
                 st = f.stat()
-                prev_meta = prev_files.get(rel)
-                if (
-                    isinstance(prev_meta, dict)
-                    and prev_meta.get("size") == st.st_size
-                    and prev_meta.get("mtime_ns") == st.st_mtime_ns
-                    and prev_meta.get("sha256")
-                ):
-                    sha_hex = str(prev_meta["sha256"])
-                else:
-                    sha_hex = _sha256_file(f)
+                sha_hex = _sha256_file(f)
                 current_entries[rel] = {
                     "size": st.st_size,
                     "mtime_ns": st.st_mtime_ns,
@@ -617,25 +633,23 @@ class CloudFileSync:
                 }
                 rel_map.append((f, rel))
 
-            effective_prev: dict[str, dict[str, Any]] = {}
-            if incremental and prev_files:
-                if self._remote_path_exists(s.url, s.token, dest_dir):
-                    effective_prev = prev_files
-
-            if incremental and effective_prev:
-                to_upload = [
-                    (f, rel)
-                    for f, rel in rel_map
-                    if rel not in effective_prev
-                    or effective_prev[rel].get("sha256") != current_entries[rel]["sha256"]
-                    or effective_prev[rel].get("size") != current_entries[rel]["size"]
-                ]
-            else:
-                to_upload = list(rel_map)
-
             to_delete: list[str] = []
-            if delete_extraneous and effective_prev:
-                to_delete = sorted(rel for rel in effective_prev if rel not in current_entries)
+            to_upload = list(rel_map)
+            if incremental and prev_files:
+                remote = self._remote_hashes(s.endpoint, aid, dest_dir, list(prev_files))
+                # Never mistake an exclusion or oversized file for a local deletion.
+                if delete_extraneous:
+                    for rel, entry in prev_files.items():
+                        path = src / rel
+                        if (rel not in current_entries and not path.exists() and not path.is_symlink()
+                                and path.resolve().is_relative_to(src) and remote.get(rel)
+                                and remote[rel] == entry.get("sha256")):
+                            to_delete.append(rel)
+                conflicts = [rel for rel, entry in current_entries.items() if rel in remote
+                             and remote[rel] not in (entry["sha256"], prev_files[rel].get("sha256"))]
+                if conflicts:
+                    raise RuntimeError("云端文件已修改，已暂停同步，请先下载或合并：" + "、".join(conflicts[:8]))
+                to_upload = [(f, rel) for f, rel in rel_map if remote.get(rel) != current_entries[rel]["sha256"]]
 
             unchanged_count = len(files) - len(to_upload)
             manifest_payload = {
@@ -758,12 +772,49 @@ class CloudFileSync:
                 "size_bytes": archive_size,
             }
 
+    @staticmethod
+    def _split_filename_stem_suffix(name: str) -> tuple[str, str]:
+        p = Path(name)
+        if name.startswith(".") and not p.suffix:
+            return name, ""
+        if name.lower().endswith(".tar.gz"):
+            return name[:-7], ".tar.gz"
+        return (p.stem or name), p.suffix
+
+    @classmethod
+    def _reserve_unique_file(cls, dest: Path) -> Path:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        stem, suffix = cls._split_filename_stem_suffix(dest.name)
+        for idx in range(0, 10000):
+            cand = dest if idx == 0 else dest.with_name(f"{stem} ({idx}){suffix}")
+            try:
+                fd = os.open(str(cand), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.close(fd)
+                return cand
+            except FileExistsError:
+                continue
+        raise RuntimeError(f"本地同名文件过多，无法自动重命名：{dest}")
+
+    @staticmethod
+    def _reserve_unique_dir(target_dir: Path) -> Path:
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        base = target_dir.name or "download"
+        for idx in range(0, 10000):
+            cand = target_dir if idx == 0 else target_dir.with_name(f"{base} ({idx})")
+            try:
+                cand.mkdir(parents=True, exist_ok=False)
+                return cand
+            except FileExistsError:
+                continue
+        raise RuntimeError(f"本地同名目录过多，无法自动重命名：{target_dir}")
+
     def download_file(
         self,
         remote_path: str,
         local_path: str = "",
         session: str = "",
         account: str = "",
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         s, aid = self.manager.resolve_existing_session(session=session, account=account)
         s, aid = self.manager.refresh_token_if_needed(s, account=aid)
@@ -787,9 +838,10 @@ class CloudFileSync:
 
             if meta.get("type") == "directory":
                 if raw_dest and dest.exists() and dest.is_dir():
-                    target_dir = dest / Path(clean).name
+                    orig_dir = dest / Path(clean).name
                 else:
-                    target_dir = dest
+                    orig_dir = dest
+                target_dir = orig_dir
                 tmp_zip = f"/content/.cpilot_dl_{uuid.uuid4().hex[:8]}.zip"
                 zip_code = (
                     "import os, zipfile\n"
@@ -814,7 +866,10 @@ class CloudFileSync:
                     with tempfile.TemporaryDirectory() as tmpdir:
                         local_zip = Path(tmpdir) / "download.zip"
                         size_bytes = self._download_remote_file_to_path(s, aid, tmp_zip, local_zip)
-                        target_dir.mkdir(parents=True, exist_ok=True)
+                        if overwrite:
+                            target_dir.mkdir(parents=True, exist_ok=True)
+                        else:
+                            target_dir = self._reserve_unique_dir(orig_dir)
                         with zipfile.ZipFile(local_zip, "r") as zf:
                             safe_extract_zip(zf, target_dir)
                 finally:
@@ -828,33 +883,46 @@ class CloudFileSync:
                     "ok": True,
                     "remote_path": clean,
                     "local_path": str(target_dir),
+                    "renamed": target_dir != orig_dir,
                     "type": "directory",
                     "size_bytes": size_bytes,
                 }
 
             if dest.exists() and dest.is_dir():
                 dest = dest / Path(clean).name
+            orig_dest = dest
             dest.parent.mkdir(parents=True, exist_ok=True)
+            final_dest = orig_dest if overwrite else self._reserve_unique_file(orig_dest)
+            committed = False
 
             raw_size = meta.get("size")
-            with tempfile.TemporaryDirectory(dir=dest.parent) as tmpdir:
-                staged = Path(tmpdir) / "download.part"
-                if meta.get("content") is not None:
-                    content = meta["content"]
-                    data = base64.b64decode(content) if meta.get("format") == "base64" else str(content).encode()
-                    size_bytes = staged.write_bytes(data)
-                else:
-                    size_bytes = self._download_remote_file_to_path(s, aid, clean, staged, known_size=int(raw_size or 0))
-                if raw_size is not None and int(raw_size) != size_bytes:
-                    raise ValueError(f"下载大小不符：预期 {raw_size} 字节，收到 {size_bytes} 字节")
-                staged.replace(dest)
+            try:
+                with tempfile.TemporaryDirectory(dir=final_dest.parent) as tmpdir:
+                    staged = Path(tmpdir) / "download.part"
+                    if meta.get("content") is not None:
+                        content = meta["content"]
+                        data = base64.b64decode(content) if meta.get("format") == "base64" else str(content).encode()
+                        size_bytes = staged.write_bytes(data)
+                    else:
+                        size_bytes = self._download_remote_file_to_path(s, aid, clean, staged, known_size=int(raw_size or 0))
+                    if raw_size is not None and int(raw_size) != size_bytes:
+                        raise ValueError(f"下载大小不符：预期 {raw_size} 字节，收到 {size_bytes} 字节")
+                    staged.replace(final_dest)
+                    committed = True
+            finally:
+                if not overwrite and not committed and final_dest.exists():
+                    try:
+                        final_dest.unlink()
+                    except OSError:
+                        pass
 
             if self.manager.watchdog:
                 self.manager.watchdog.mark_active(s.endpoint, aid)
             return {
                 "ok": True,
                 "remote_path": clean,
-                "local_path": str(dest),
+                "local_path": str(final_dest),
+                "renamed": final_dest != orig_dest,
                 "type": "file",
                 "size_bytes": size_bytes,
             }
@@ -873,6 +941,8 @@ class CloudFileSync:
             else (Path.home() / "Downloads")
         )
         target_root.mkdir(parents=True, exist_ok=True)
+        prefix = datetime.now().strftime("ColabPilot-%Y%m%d-%H%M%S-")
+        target_root = Path(tempfile.mkdtemp(prefix=prefix, dir=target_root))
 
         cleaned_patterns = [_clean_remote_path(str(p)) for p in (patterns or []) if str(p or "").strip()]
         glob_patterns = [p for p in cleaned_patterns if any(ch in p for ch in "*?[")]
@@ -936,7 +1006,8 @@ class CloudFileSync:
             try:
                 name = Path(rpath).name
                 dest = target_root / name
-                if not name or name in {".", ".."} or dest.resolve().parent != target_root:
+                if (not name or name in {".", ".."} or ":" in name or name != name.rstrip(". ")
+                        or dest.resolve().parent != target_root):
                     raise ValueError("产物路径超出目标目录")
                 if dest in destinations:
                     raise ValueError(f"同名产物冲突：{name}")
@@ -947,6 +1018,13 @@ class CloudFileSync:
                     session=s.name,
                     account=aid,
                 )
+                if res.get("type") == "file":
+                    saved_file = Path(str(res.get("local_path") or dest))
+                    directory, _, filename = rpath.rpartition("/")
+                    digest = self._remote_hashes(s.endpoint, aid, directory or "/", [filename]).get(filename)
+                    if not digest or digest != _sha256_file(saved_file):
+                        raise ValueError(f"文件校验失败，请重新下载：{name}")
+                    res["sha256"] = digest
                 downloaded_items.append(res)
             except Exception as exc:
                 errors.append({"remote_path": rpath, "error": str(exc)})

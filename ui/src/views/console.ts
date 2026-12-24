@@ -16,6 +16,7 @@ export interface ConsoleUiState {
   interrupting: boolean;
   restartingLocalKernel: boolean;
   execution: any | null;
+  recoveredNotice: string | null;
   copiedKey: string | null;
   fileSession: string;
   remotePath: string;
@@ -113,6 +114,18 @@ export function renderConsoleTab(snap: Snapshot, con: ConsoleUiState): string {
   const outputSection =
     exec || isRunning
       ? `
+        ${
+          con.recoveredNotice
+            ? `
+              <div class="banner banner-info mt-12" style="margin-bottom:0;">
+                <div class="banner-body">
+                  ${ICONS.history}
+                  <span>${esc(con.recoveredNotice)}</span>
+                </div>
+              </div>
+            `
+            : ""
+        }
         <div class="output-panel">
           <div class="output-head">
             <div class="flex-row">
@@ -124,8 +137,21 @@ export function renderConsoleTab(snap: Snapshot, con: ConsoleUiState): string {
                   ? "正在连接执行节点..."
                   : ""
               }</span>
+              ${
+                exec?.artifact_dir
+                  ? `<span class="muted mono" style="font-size:12px;">产物目录: ${esc(exec.artifact_dir)}</span>`
+                  : ""
+              }
             </div>
             <div class="flex-row">
+              ${
+                exec?.artifact_dir
+                  ? `<button class="btn btn-ghost btn-sm" data-action="copy-artifact-dir" data-path="${esc(exec.artifact_dir)}">
+                      ${con.copiedKey === "artifact-dir" ? ICONS.check : ICONS.copy}
+                      <span>${con.copiedKey === "artifact-dir" ? "已复制路径" : "产物路径"}</span>
+                    </button>`
+                  : ""
+              }
               ${
                 combinedText
                   ? `<button class="btn btn-ghost btn-sm" data-action="copy-output">

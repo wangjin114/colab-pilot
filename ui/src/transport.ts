@@ -32,7 +32,7 @@ export class WorkbenchTransport {
       return;
     }
 
-    const app = new App({ name: "ColabPilot", version: "1.1.0" }, {});
+    const app = new App({ name: "ColabPilot", version: "1.1.1" }, {});
     this.app = app;
 
     app.ontoolresult = (result: any) => {

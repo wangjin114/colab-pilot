@@ -27,17 +27,81 @@ export interface AccountsUiState {
   editingAccount: string | null;
   editLabelDraft: string;
   confirmRemoveAccount: string | null;
+  expandedStopAccount: string | null;
+  confirmOtherStop: { account: string; endpoint: string; force: boolean } | null;
+  stoppingOtherKey: string | null;
   busy: boolean;
   scanningAll: boolean;
 }
 
-export function renderOtherAccountsBurnBanner(snap: Snapshot): string {
+export function renderOtherAccountsBurnBanner(snap: Snapshot, ui: AccountsUiState): string {
   const burning = snap.accounts?.other_burning_accounts || [];
   if (!burning.length) return "";
   return burning
     .map((b) => {
       const disp = b.label ? `${b.label} (${b.email})` : b.email;
       const hws = (b.hardwares || []).join(", ") || "VM";
+      const list = b.assignments || [];
+      const isExpanded = ui.expandedStopAccount === b.account_id;
+
+      const subListHtml =
+        isExpanded && list.length > 0
+          ? `
+            <div class="banner-sublist">
+              ${list
+                .map((a) => {
+                  const key = `${b.account_id}::${a.endpoint}`;
+                  const isStopping = ui.stoppingOtherKey === key;
+                  const isConfirm =
+                    ui.confirmOtherStop?.account === b.account_id &&
+                    ui.confirmOtherStop?.endpoint === a.endpoint;
+                  const isForce = Boolean(isConfirm && ui.confirmOtherStop?.force);
+                  return `
+                    <div class="banner-subrow">
+                      <div class="flex-row">
+                        <span class="tag tag-accent">${esc(a.hardware)}</span>
+                        <strong class="mono">${esc(a.name)}</strong>
+                        <span class="muted">${esc(a.shape)}</span>
+                        <span class="muted mono" style="font-size:12px;">${esc(a.endpoint)}</span>
+                        ${
+                          a.kernel_status === "busy"
+                            ? `<span class="pill pill-accent"><span class="pulse-dot"></span>执行中</span>`
+                            : ""
+                        }
+                      </div>
+                      <div class="flex-row">
+                        ${
+                          isStopping
+                            ? `<span class="muted" style="font-size:12px;">正在停机释放...</span>`
+                            : isConfirm
+                            ? `
+                              <button
+                                class="btn btn-danger btn-sm"
+                                data-action="other-stop-confirm"
+                                data-account="${esc(b.account_id)}"
+                                data-endpoint="${esc(a.endpoint)}"
+                                ${isForce ? 'data-force="1"' : ""}
+                              >
+                                ${isForce ? ICONS.alert : ICONS.stop}
+                                <span>${
+                                  isForce
+                                    ? `强制终止任务并释放 ${esc(a.hardware)} (${esc(a.name)})`
+                                    : `确认释放 ${esc(a.hardware)} (${esc(a.name)})`
+                                }</span>
+                              </button>
+                              <button class="btn btn-sm" data-action="other-stop-cancel">取消</button>
+                            `
+                            : `<button class="btn btn-danger btn-sm" data-action="other-stop-ask" data-account="${esc(b.account_id)}" data-endpoint="${esc(a.endpoint)}">${ICONS.stop}<span>停机此实例</span></button>`
+                        }
+                      </div>
+                    </div>
+                  `;
+                })
+                .join("")}
+            </div>
+          `
+          : "";
+
       return `
         <div class="banner banner-danger">
           <div class="banner-body">
@@ -46,8 +110,15 @@ export function renderOtherAccountsBurnBanner(snap: Snapshot): string {
           </div>
           <div class="flex-row">
             <button class="btn btn-sm" data-action="switch-account" data-account="${esc(b.account_id)}">${ICONS.user}<span>切换查看</span></button>
-            <button class="btn btn-danger btn-sm" data-action="stop-other-account" data-account="${esc(b.account_id)}">${ICONS.stop}<span>一键停机</span></button>
+            ${
+              list.length > 0
+                ? `<button class="btn btn-danger btn-sm" data-action="toggle-other-stop" data-account="${esc(b.account_id)}">${ICONS.stop}<span>${
+                    isExpanded ? "收起选择" : "逐台停机"
+                  }</span></button>`
+                : ""
+            }
           </div>
+          ${subListHtml}
         </div>
       `;
     })

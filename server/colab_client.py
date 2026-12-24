@@ -35,9 +35,11 @@ from colab_cli.utils import get_status_code
 from auth import create_colab_client, load_credentials_for_account, open_state_store
 from settings import (
     runtime_lock,
+    record_runtime_activity,
     get_account_bucket,
     get_mutable_account_bucket,
     load_settings,
+    normalize_account_id,
     resolve_account_id,
     update_settings,
 )
@@ -451,6 +453,7 @@ class ColabManager:
             accelerator=accel_val,
             machine_shape=Shape.HIGH_RAM.name if shape == Shape.HIGH_RAM else Shape.STANDARD.name,
         )
+        record_runtime_activity(endpoint, aid, managed=True)
         store = open_state_store(aid)
         store.add(s)
         self._set_active_session_name(s.name, aid)
@@ -589,6 +592,9 @@ class ColabManager:
             raise RuntimeError("当前账号没有运行中的 Colab 实例")
         key = (session or "").strip()
         if key:
+            for candidate in synced.values():
+                if candidate.endpoint == key:
+                    return candidate, aid
             if key in synced:
                 return synced[key], aid
             for s in synced.values():
@@ -615,15 +621,13 @@ class ColabManager:
     ) -> tuple[SessionState, bool, str]:
         synced, _, aid = self.sync_sessions(account=account)
         key = (session or "").strip()
+        account = aid if aid and aid != "default" else account
         self._request.failover = None
         want_hw = hardware_label(accelerator) if accelerator else ""
 
         chosen: Optional[SessionState] = None
         if key:
-            for s in synced.values():
-                if s.name == key or s.endpoint == key:
-                    chosen = s
-                    break
+            chosen = next((s for s in synced.values() if s.endpoint == key), None) or synced.get(key)
             if chosen is None and not auto_create:
                 raise RuntimeError(f"会话 '{key}' 不存在且未启用自动建机")
         elif want_hw:
@@ -679,10 +683,10 @@ class ColabManager:
                     cand_hm = bool(cand.get("high_mem", False))
                     if high_mem and not cand_hm:
                         continue
-                    try:
-                        cand_aid = self.resolve_scope(cand_acc) or cand_acc or aid
-                    except Exception:
-                        cand_aid = cand_acc or aid
+                    # A capacity retry may change hardware, never the billing principal.
+                    if cand_acc and cand_acc != aid:
+                        continue
+                    cand_aid, cand_acc = aid, account
                     sig = (cand_aid, cand_hw, cand_hm)
                     if sig in tried:
                         continue
@@ -690,7 +694,7 @@ class ColabManager:
 
                     if self.budget_gate_checker is not None:
                         cand_allowed, _ = self.budget_gate_checker(
-                            cand_hw, cand_hm, estimated_minutes, confirmed and cand_hw == eff_hw, cand_acc
+                            cand_hw, cand_hm, estimated_minutes, False, cand_acc
                         )
                         if not cand_allowed:
                             continue
@@ -737,10 +741,23 @@ class ColabManager:
             "specs": specs or self.get_cached_specs(s.endpoint, aid) or {},
         }
 
-    def stop_runtime(self, endpoint_or_name: str = "", account: str = "") -> dict[str, Any]:
-        client, _, aid = self.require_client(account=account)
-        synced, assignments, aid = self.sync_sessions(client=client, account=account)
+    def stop_runtime(
+        self,
+        endpoint_or_name: str = "",
+        account: str = "",
+        *,
+        guarded: bool = False,
+        force: bool = False,
+    ) -> dict[str, Any]:
         key = (endpoint_or_name or "").strip()
+        req_acc = normalize_account_id(account)
+        if guarded and (not key or key.lower() == "all" or not req_acc):
+            raise ValueError("请选择具体账号和实例")
+        client, _, aid = self.require_client(account=account)
+        if guarded and normalize_account_id(aid) != req_acc:
+            raise ValueError("请选择具体账号和实例")
+        scope = aid if aid != "default" else account
+        synced, assignments, aid = self.sync_sessions(client=client, account=scope)
         if not assignments:
             return {"stopped": [], "count": 0, "account_id": aid, "message": "当前无活跃实例需要关闭"}
 
@@ -751,10 +768,8 @@ class ColabManager:
                 targets.append((a.endpoint, hardware_label(a.accelerator.value), by_ep.get(a.endpoint)))
         else:
             matched_ep = None
-            for s in synced.values():
-                if s.name == key or s.endpoint == key:
-                    matched_ep = s.endpoint
-                    break
+            if not guarded and not any(a.endpoint == key for a in assignments) and key in synced:
+                matched_ep = synced[key].endpoint
             for a in assignments:
                 if a.endpoint == key or a.endpoint == matched_ep:
                     targets.append((a.endpoint, hardware_label(a.accelerator.value), by_ep.get(a.endpoint)))
@@ -766,6 +781,15 @@ class ColabManager:
         stopped: list[dict[str, str]] = []
         for ep, hw, st in targets:
             with runtime_lock(ep), get_endpoint_lock(ep):
+                if guarded and not force:
+                    try:
+                        busy_now = self.is_kernel_busy_remote(ep, scope)
+                    except Exception as exc:
+                        raise RuntimeError(
+                            "无法确认实例内核是否空闲，为防误断任务已暂停停机；如需立即停止计费请点击「强制停机」"
+                        ) from exc
+                    if busy_now:
+                        raise RuntimeError("实例仍在执行任务，请先中断任务，或再次点击「强制停机」")
                 client.unassign(ep)
                 if st:
                     try:

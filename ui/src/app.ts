@@ -34,6 +34,7 @@ let pollTimer: number | null = null;
 let jobPollTimer: number | null = null;
 let copiedKey: string | null = null;
 let copiedTimer: number | null = null;
+let lastAttachedJobId: string | null = null;
 
 const accountsUi: AccountsUiState = {
   drawerOpen: false,
@@ -44,6 +45,9 @@ const accountsUi: AccountsUiState = {
   editingAccount: null,
   editLabelDraft: "",
   confirmRemoveAccount: null,
+  expandedStopAccount: null,
+  confirmOtherStop: null,
+  stoppingOtherKey: null,
   busy: false,
   scanningAll: false,
 };
@@ -77,6 +81,7 @@ const overviewUi: OverviewUiState = {
   restartingSessions: {},
   stoppingEndpoints: {},
   confirmStopEndpoint: null,
+  confirmStopForce: false,
   copiedKey: null,
 };
 
@@ -109,6 +114,7 @@ const consoleUi: ConsoleUiState = {
   interrupting: false,
   restartingLocalKernel: false,
   execution: null,
+  recoveredNotice: null,
   copiedKey: null,
   fileSession: "",
   remotePath: "/content",
@@ -233,10 +239,116 @@ function syncPolling() {
   }
 }
 
+function isConsoleJobRunning(): boolean {
+  return consoleUi.jobStatus === "starting" || consoleUi.jobStatus === "running";
+}
+
+function publishGuardState() {
+  const otherBurn = snapshot?.accounts?.other_burning_accounts || [];
+  const activeVms =
+    (snapshot?.cloud.assignments.length || 0) +
+    otherBurn.reduce((acc, item) => acc + (item.assignments_count || 0), 0);
+  const burnRate =
+    (snapshot?.cloud.usage?.burn_rate_hourly || 0) +
+    otherBurn.reduce((acc, item) => acc + (item.burn_rate || 0), 0);
+  (window as any).__CPILOT_GUARD_STATE__ = {
+    activeVms,
+    burnRate: Number(burnRate.toFixed(2)),
+    jobRunning: isConsoleJobRunning(),
+  };
+}
+
+function restoreConsoleControlsFromJob(snap: Snapshot, recJob: NonNullable<Snapshot["active_console_job"]>) {
+  if (recJob.target === "local") {
+    consoleUi.target = "local";
+    consoleUi.account = "";
+    consoleUi.highMem = false;
+  } else {
+    const sess = String(recJob.execution?.session || "").trim();
+    const hw = String(recJob.execution?.hardware || "T4").trim().toUpperCase();
+    const active = snap.cloud.assignments || [];
+    if (sess && active.some((a) => a.name === sess)) {
+      consoleUi.target = `session:${sess}`;
+    } else if (["CPU", "T4", "L4", "A100", "G4"].includes(hw)) {
+      consoleUi.target = `auto:${hw}`;
+    }
+    if (recJob.account !== undefined) consoleUi.account = recJob.account || "";
+    if (recJob.high_mem !== undefined) consoleUi.highMem = Boolean(recJob.high_mem);
+  }
+  if (recJob.auto_stop !== undefined) consoleUi.autoStop = Boolean(recJob.auto_stop);
+  if (Array.isArray(recJob.pull_artifacts) && recJob.pull_artifacts.length > 0) {
+    consoleUi.pullArtifacts = recJob.pull_artifacts.join(", ");
+  }
+}
+
+function syncRecoverableConsoleJob(snap: Snapshot) {
+  const recJob = snap.active_console_job;
+  if (!recJob || !recJob.job_id) return;
+
+  if (!recJob.finished) {
+    if (consoleUi.jobId !== recJob.job_id) {
+      const wasDetached = lastAttachedJobId !== recJob.job_id;
+      consoleUi.jobId = recJob.job_id;
+      lastAttachedJobId = recJob.job_id;
+      consoleUi.jobStatus = recJob.status;
+      consoleUi.elapsedSec = recJob.elapsed_seconds || 0;
+      consoleUi.interrupting = Boolean(recJob.interrupt_requested);
+      consoleUi.execution = recJob.execution || null;
+      if (recJob.code && !isTyping()) {
+        consoleUi.code = recJob.code;
+      }
+      restoreConsoleControlsFromJob(snap, recJob);
+      if (wasDetached) {
+        consoleUi.recoveredNotice = "已自动接管后台正在运行的控制台任务，实时输出已恢复连接。";
+      }
+      scheduleJobPoll();
+    }
+    return;
+  }
+
+  if (!consoleUi.jobId && !consoleUi.execution && lastAttachedJobId !== recJob.job_id) {
+    lastAttachedJobId = recJob.job_id;
+    consoleUi.jobId = recJob.job_id;
+    consoleUi.jobStatus = recJob.status;
+    consoleUi.elapsedSec = recJob.elapsed_seconds || 0;
+    consoleUi.interrupting = false;
+    let execObj = recJob.execution || null;
+    if (recJob.error && (!execObj?.errors || execObj.errors.length === 0)) {
+      execObj = {
+        ...(execObj || {}),
+        errors: [{ ename: "RuntimeError", evalue: recJob.error, traceback: "" }],
+      };
+    }
+    consoleUi.execution = execObj;
+    if (recJob.code && !isTyping()) {
+      consoleUi.code = recJob.code;
+    }
+    restoreConsoleControlsFromJob(snap, recJob);
+    consoleUi.recoveredNotice = recJob.recovered_after_restart
+      ? "检测到本地服务曾重启，已为你恢复断连前的代码与输出记录。"
+      : "已恢复最近一次后台控制台任务的执行输出。";
+  }
+}
+
 function applySnapshot(snap: Snapshot) {
-  if (snapshot?.cloud.account_id !== snap.cloud.account_id ||
-      snapshot?.cloud.assignments.map(a => a.endpoint).join(",") !== snap.cloud.assignments.map(a => a.endpoint).join(",")) {
+  if (
+    snapshot?.cloud.account_id !== snap.cloud.account_id ||
+    snapshot?.cloud.assignments.map((a) => a.endpoint).join(",") !==
+      snap.cloud.assignments.map((a) => a.endpoint).join(",")
+  ) {
     overviewUi.confirmStopEndpoint = null;
+    overviewUi.confirmStopForce = false;
+  }
+  const nextOtherEps = new Set(
+    (snap.accounts?.other_burning_accounts || []).flatMap((b) =>
+      (b.assignments || []).map((a) => `${b.account_id}::${a.endpoint}`)
+    )
+  );
+  if (
+    accountsUi.confirmOtherStop &&
+    !nextOtherEps.has(`${accountsUi.confirmOtherStop.account}::${accountsUi.confirmOtherStop.endpoint}`)
+  ) {
+    accountsUi.confirmOtherStop = null;
   }
   snapshot = snap;
   if (snap.notice) showToast(snap.notice);
@@ -246,6 +358,8 @@ function applySnapshot(snap: Snapshot) {
   } else if (!consoleUi.fileSession && active.length > 0) {
     consoleUi.fileSession = active[0].name;
   }
+  syncRecoverableConsoleJob(snap);
+  publishGuardState();
   syncPolling();
 }
 
@@ -419,6 +533,7 @@ async function startConsoleRun() {
   consoleUi.elapsedSec = 0;
   consoleUi.interrupting = false;
   consoleUi.execution = null;
+  consoleUi.recoveredNotice = null;
   render({ autoScrollOutput: true });
 
   const pullArtifacts = consoleUi.autoStop
@@ -452,8 +567,10 @@ async function startConsoleRun() {
       return;
     }
     consoleUi.jobId = res.job_id;
+    lastAttachedJobId = res.job_id;
     consoleUi.jobStatus = res.status;
     consoleUi.execution = res.execution;
+    publishGuardState();
     scheduleJobPoll();
   } catch (err: any) {
     consoleUi.jobStatus = "error";
@@ -535,16 +652,19 @@ function scheduleJobPoll() {
         scheduleJobPoll();
       } else {
         consoleUi.interrupting = false;
+        publishGuardState();
         if (view.execution?.auto_stop_error) {
           showToast(view.execution.auto_stop_error, true);
         } else if (view.execution?.pulled_artifacts?.length) {
-          showToast("已回传 " + view.execution.pulled_artifacts.length + " 项产物");
+          const dirSuffix = view.execution?.artifact_dir ? ` -> ${view.execution.artifact_dir}` : "";
+          showToast(`已校验回传 ${view.execution.pulled_artifacts.length} 项产物${dirSuffix}`);
         }
         render({ autoScrollOutput: true });
         void refreshNow({ silent: true });
       }
     } catch (err: any) {
       consoleUi.jobStatus = "error";
+      publishGuardState();
       showToast(err?.message || "轮询任务状态失败", true);
       render();
     }
@@ -574,6 +694,22 @@ async function refreshRemoteFiles(newPath?: string) {
 
 function renderAlertsBar(snap: Snapshot): string {
   const parts: string[] = [];
+  if (isConsoleJobRunning() && activeTab !== "console") {
+    const targetDesc = consoleUi.execution?.hardware
+      ? `${consoleUi.execution.hardware} (${consoleUi.execution.session || consoleUi.execution.target || ""})`
+      : consoleUi.target === "local"
+      ? "本机 Python / RTX"
+      : "云端实例";
+    parts.push(`
+      <div class="banner banner-info">
+        <div class="banner-body">
+          ${ICONS.terminal}
+          <span><strong>控制台任务后台运行中：</strong>目标 <span class="mono">${esc(targetDesc)}</span> · 已运行 ${consoleUi.elapsedSec.toFixed(1)}s</span>
+        </div>
+        <button class="btn btn-primary btn-sm" data-action="go-tab" data-tab="console">${ICONS.terminal}<span>查看实时输出</span></button>
+      </div>
+    `);
+  }
   if (snap.alerts?.low_balance?.active) {
     const lb = snap.alerts.low_balance;
     parts.push(`
@@ -596,7 +732,7 @@ function renderAlertsBar(snap: Snapshot): string {
             }
           </span>
         </div>
-        <button class="btn btn-danger btn-sm" data-action="rt-stop-ask" data-endpoint="${esc(ir.endpoint)}">${ICONS.stop}<span>停机</span></button>
+        <button class="btn btn-danger btn-sm" data-action="rt-stop-ask" data-account="${esc(snap.cloud.account_id || "")}" data-endpoint="${esc(ir.endpoint)}">${ICONS.stop}<span>选择停机</span></button>
       </div>
     `);
   }
@@ -659,7 +795,9 @@ function render(opts: { autoScrollOutput?: boolean } = {}) {
   const totalAcc = snapshot.accounts?.total_accounts ?? 0;
   const otherBurningCount = snapshot.accounts?.other_burning_accounts?.length ?? 0;
   const activeCount = snapshot.cloud.assignments.length;
+  const jobRunning = isConsoleJobRunning();
   const isLightTheme = document.documentElement.dataset.theme === "light";
+  publishGuardState();
 
   let mainBody = "";
   if (activeTab === "overview") mainBody = renderOverviewTab(snapshot, overviewUi);
@@ -690,6 +828,7 @@ function render(opts: { autoScrollOutput?: boolean } = {}) {
           <button class="tab-btn ${activeTab === "console" ? "active" : ""}" data-action="go-tab" data-tab="console">
             ${ICONS.terminal}
             <span>控制台</span>
+            ${jobRunning ? `<span class="tab-badge has-active">运行中</span>` : ""}
           </button>
         </nav>
 
@@ -712,7 +851,7 @@ function render(opts: { autoScrollOutput?: boolean } = {}) {
         </div>
       </header>
 
-      ${renderOtherAccountsBurnBanner(snapshot)}
+      ${renderOtherAccountsBurnBanner(snapshot, accountsUi)}
       ${renderAlertsBar(snapshot)}
 
       <main>${mainBody}</main>
@@ -1047,25 +1186,66 @@ document.addEventListener("click", async (ev) => {
       const res = await transport.callTool("app_colab_auth", { action: "switch", account: acc });
       overviewUi.editingBilling = false;
       overviewUi.confirmStopEndpoint = null;
+      overviewUi.confirmStopForce = false;
+      accountsUi.confirmOtherStop = null;
       if (res.snapshot) applySnapshot(res.snapshot);
       showToast(`已切换至账号 ${res.label || res.email}`);
     } catch (err: any) {
       showToast(err?.message || "切换账号失败", true);
     }
     render();
-  } else if (action === "stop-other-account") {
+  } else if (action === "toggle-other-stop") {
     const acc = btn.dataset.account || "";
+    accountsUi.expandedStopAccount = accountsUi.expandedStopAccount === acc ? null : acc;
+    accountsUi.confirmOtherStop = null;
+    render();
+  } else if (action === "other-stop-ask") {
+    const acc = btn.dataset.account || "";
+    const ep = btn.dataset.endpoint || "";
+    if (!acc || !ep) return;
+    accountsUi.expandedStopAccount = acc;
+    accountsUi.confirmOtherStop = { account: acc, endpoint: ep, force: false };
+    render();
+  } else if (action === "other-stop-cancel") {
+    accountsUi.confirmOtherStop = null;
+    render();
+  } else if (action === "other-stop-confirm") {
+    const acc = btn.dataset.account || "";
+    const ep = btn.dataset.endpoint || "";
+    const force = btn.dataset.force === "1";
+    if (
+      !acc ||
+      !ep ||
+      accountsUi.confirmOtherStop?.account !== acc ||
+      accountsUi.confirmOtherStop?.endpoint !== ep
+    ) {
+      return;
+    }
+    const key = `${acc}::${ep}`;
+    accountsUi.confirmOtherStop = null;
+    accountsUi.stoppingOtherKey = key;
+    render();
     try {
       const res = await transport.callTool("stop_colab_runtime", {
-        endpoint_or_name: "all",
         account: acc,
+        endpoint_or_name: ep,
+        guarded: true,
+        force,
       });
       if (res.snapshot) applySnapshot(res.snapshot);
-      showToast(`已停机释放账号 ${acc} 下的全部实例`);
+      else await refreshNow({ allAccounts: true, silent: true });
+      showToast(`已释放账号 ${acc} 的实例 ${ep}`);
     } catch (err: any) {
-      showToast(err?.message || "跨账号停机失败", true);
+      const msg = String(err?.message || "跨账号停机失败");
+      if (!force && (msg.includes("执行任务") || msg.includes("强制停机"))) {
+        accountsUi.expandedStopAccount = acc;
+        accountsUi.confirmOtherStop = { account: acc, endpoint: ep, force: true };
+      }
+      showToast(msg, true);
+    } finally {
+      accountsUi.stoppingOtherKey = null;
+      render();
     }
-    render();
   } else if (action === "start-rename-account") {
     accountsUi.editingAccount = btn.dataset.account || null;
     accountsUi.editLabelDraft = btn.dataset.label || "";
@@ -1209,28 +1389,47 @@ document.addEventListener("click", async (ev) => {
       render();
     }
   } else if (action === "rt-stop-ask") {
+    const ep = btn.dataset.endpoint || null;
     activeTab = "overview";
-    overviewUi.confirmStopEndpoint = btn.dataset.endpoint || null;
+    overviewUi.confirmStopEndpoint = ep;
+    overviewUi.confirmStopForce = false;
     render();
+    if (ep) {
+      document.getElementById(`rt-card-${ep}`)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
     document.querySelector<HTMLElement>('[data-action="rt-stop-cancel"]')?.focus();
   } else if (action === "rt-stop-cancel") {
     overviewUi.confirmStopEndpoint = null;
+    overviewUi.confirmStopForce = false;
     render();
   } else if (action === "rt-stop-confirm") {
     const ep = btn.dataset.endpoint;
-    if (!ep || ep !== overviewUi.confirmStopEndpoint) return;
+    const acc = btn.dataset.account || snapshot?.cloud.account_id || "";
+    const force = btn.dataset.force === "1";
+    if (!ep || !acc || ep !== overviewUi.confirmStopEndpoint) return;
     overviewUi.confirmStopEndpoint = null;
-    if (ep !== "all") overviewUi.stoppingEndpoints[ep] = true;
+    overviewUi.confirmStopForce = false;
+    overviewUi.stoppingEndpoints[ep] = true;
     render();
     try {
-      const res = await transport.callTool("stop_colab_runtime", { endpoint_or_name: ep });
+      const res = await transport.callTool("stop_colab_runtime", {
+        account: acc,
+        endpoint_or_name: ep,
+        guarded: true,
+        force,
+      });
       if (res.snapshot) applySnapshot(res.snapshot);
       else await refreshNow({ silent: true });
-      showToast("停机请求已完成，请核对实例列表和当前消耗");
+      showToast(`已停机释放实例 ${ep}，计费已停止`);
     } catch (err: any) {
-      showToast(err?.message || "停机失败", true);
+      const msg = String(err?.message || "停机失败");
+      if (!force && (msg.includes("执行任务") || msg.includes("强制停机"))) {
+        overviewUi.confirmStopEndpoint = ep;
+        overviewUi.confirmStopForce = true;
+      }
+      showToast(msg, true);
     } finally {
-      if (ep !== "all") delete overviewUi.stoppingEndpoints[ep];
+      delete overviewUi.stoppingEndpoints[ep];
       render();
     }
   } else if (action === "sim-preset") {
@@ -1375,9 +1574,14 @@ document.addEventListener("click", async (ev) => {
     consoleUi.code = "";
     render();
   } else if (action === "con-clear-output") {
+    const oldId = consoleUi.jobId;
     consoleUi.execution = null;
     consoleUi.jobStatus = null;
     consoleUi.jobId = null;
+    consoleUi.recoveredNotice = null;
+    if (oldId) {
+      void transport.callTool("app_console_job", { action: "dismiss", job_id: oldId }).catch(() => {});
+    }
     render();
   } else if (action === "con-run") {
     await startConsoleRun();
@@ -1397,6 +1601,9 @@ document.addEventListener("click", async (ev) => {
     }
   } else if (action === "copy-output") {
     await copyText(buildCombinedConsoleText(consoleUi.execution), "console-out");
+  } else if (action === "copy-artifact-dir") {
+    const p = btn.dataset.path || "";
+    if (p) await copyText(p, "artifact-dir", "已复制产物目录路径");
   } else if (action === "copy-update-cmd") {
     const cmd = getUpdateCommand(snapshot?.local?.host_os);
     await copyText(cmd, "update-cmd", `已复制更新命令：${cmd}`);
@@ -1457,7 +1664,11 @@ document.addEventListener("click", async (ev) => {
         local_path: consoleUi.localDownloadDir.trim(),
         session: consoleUi.fileSession,
       });
-      showToast(`已下载至本机：${res.local_path}`);
+      showToast(
+        res.renamed
+          ? `检测到同名历史文件，已自动重命名保存至：${res.local_path}`
+          : `已下载至本机：${res.local_path}`
+      );
     } catch (err: any) {
       showToast(err?.message || "下载失败", true);
     }

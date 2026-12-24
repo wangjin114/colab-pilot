@@ -180,7 +180,9 @@ class IdleWatchdog:
 
                 idle_mins = round(idle_sec / 60.0, 1)
                 is_alert = bool(alert_min > 0 and idle_mins >= alert_min)
-                rem_stop_min = round(max(0.0, stop_min - idle_mins), 1) if stop_min > 0 else None
+                managed = (disk_rec or {}).get("managed") is True
+                limit = stop_min if managed else 0
+                rem_stop_min = round(max(0.0, limit - idle_mins), 1) if limit else None
 
                 a["idle_minutes"] = idle_mins
                 a["is_idle_alert"] = is_alert
@@ -189,8 +191,9 @@ class IdleWatchdog:
                     "busy": is_busy,
                     "idle_minutes": idle_mins,
                     "alert_minutes": alert_min,
-                    "auto_stop_enabled": stop_min > 0,
-                    "auto_stop_minutes": stop_min,
+                    "managed": managed,
+                    "auto_stop_enabled": limit > 0,
+                    "auto_stop_minutes": limit,
                     "remaining_minutes": rem_stop_min,
                 }
                 if is_alert:
@@ -200,7 +203,7 @@ class IdleWatchdog:
                             "name": a.get("name"),
                             "hardware": a.get("hardware") or "CPU",
                             "idle_minutes": idle_mins,
-                            "auto_stop_minutes": stop_min,
+                            "auto_stop_minutes": limit,
                             "rate_hourly": a.get("rate_hourly"),
                         }
                     )

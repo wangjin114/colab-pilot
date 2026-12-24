@@ -207,7 +207,8 @@ def load_credentials_for_account(
     accounts = settings.get("accounts") or {}
     has_accounts = isinstance(accounts, dict) and len(accounts) > 0
 
-    if (account or "").strip():
+    req_acc = normalize_account_id(account)
+    if req_acc and not (not has_accounts and req_acc == "default"):
         try:
             aid = resolve_account_id(settings, account, strict=True)
         except ValueError as exc:

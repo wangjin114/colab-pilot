@@ -142,6 +142,7 @@ class CloudExecutor:
                     raise RuntimeError("未配置产物下载器")
                 result = self.artifact_puller(paths, local_dir, s.name, aid)
                 target["pulled_artifacts"] = result.get("files") or []
+                target["artifact_dir"] = result.get("local_dir")
                 errors = result.get("errors") or []
                 if not errors and (not target["pulled_artifacts"] or result.get("ok") is False):
                     errors = [{"error": "未完整下载指定产物"}]
