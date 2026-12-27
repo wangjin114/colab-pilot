@@ -12,7 +12,7 @@ using Microsoft.Web.WebView2.Core;
 
 [assembly: AssemblyTitle("ColabPilot")]
 [assembly: AssemblyProduct("ColabPilot")]
-[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
 
 sealed partial class Pilot : Form
 {

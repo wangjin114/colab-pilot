@@ -1729,3 +1729,17 @@ input[type="range"].range-slider::-webkit-slider-thumb:hover {
 .metric-cell strong { display: block; font: 600 16px/1.8 var(--mono); overflow-wrap: anywhere; }
 .metric-cell svg { display: block; height: 26px; width: 100%; color: var(--info); }
 .metric-cell:nth-child(even) svg { color: var(--tpu); }
+
+.client-setup p { margin: 0; font-size: 12px; line-height: 1.6; }
+.client-setup-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 0;
+  gap: 6px;
+}
+.client-setup-entry { padding-bottom: 9px; border-bottom: 1px solid var(--border-subtle); }
+.client-setup-entry summary { cursor: pointer; font-size: 12px; }
+.client-setup-entry code { display: block; margin-top: 6px; overflow-wrap: anywhere; user-select: all; }
+.client-setup-entry + p { margin-top: 9px; }

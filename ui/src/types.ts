@@ -313,6 +313,7 @@ export interface Snapshot {
     ok: boolean;
     elapsed_seconds: number;
   }>;
+  client_setup?: Partial<Record<"claude" | "codex", string>>;
   active_console_job?: RecoverableConsoleJob | null;
   notice?: string | null;
 }

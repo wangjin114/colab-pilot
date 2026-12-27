@@ -16,7 +16,7 @@ description: 本机 RTX + Google Colab 多账号混合算力领航与直连执�
 3. **增量同步、关机前拉回产物与即时关机**：
    - 传单文件、文件夹或整个代码仓库使用 `colab_upload_file(..., use_gitignore=True, incremental=True)`（大文件分块流式传输，目录按哈希增量同步）。
    - 一次性任务在 `run_pilot_code` / `run_pilot_shell` / `run_pilot_notebook` 中传 `auto_stop=True`，并通过 `pull_artifacts=["/content/outputs/*.pt"]` 与 `local_artifact_dir` 在自动销毁 VM 前先把产物拉回本机。
-   - 多步任务完成后先用 `colab_download_file` 拉回产物，再调用 `stop_colab_runtime` 并核验消耗速率归零（`0.00 CU/hr`）。
+   - 多步任务完成后先用 `colab_download_file` 拉回产物，再指定具体账号与 endpoint 调用 `stop_colab_runtime` 并核验消耗速率归零（`0.00 CU/hr`）。
 4. **打开可视化工作台**：
    - Antigravity 桌面端调用 `open_colab_pilot`。
-   - T3 Code 或浏览器环境调用 `open_web_dashboard`。
+   - Claude Code、Codex、T3 Code 或浏览器环境调用 `open_web_dashboard`。

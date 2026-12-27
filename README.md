@@ -13,7 +13,7 @@
   <a href="https://github.com/wangjin114/colab-pilot/releases"><img src="https://img.shields.io/github/v/release/wangjin114/colab-pilot?color=ffab27&style=flat-square" alt="Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="License" /></a>
   <img src="https://img.shields.io/badge/python-3.12%2B-38bdf8?style=flat-square" alt="Python" />
-  <img src="https://img.shields.io/badge/MCP-Antigravity%20%7C%20T3%20Code-fb923c?style=flat-square" alt="MCP" />
+  <img src="https://img.shields.io/badge/MCP-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity%20%7C%20T3%20Code-fb923c?style=flat-square" alt="MCP" />
 </p>
 
 </div>
@@ -34,7 +34,7 @@
 | **跨进程防烧钱看门狗与预算闸门** | 跨多会话共享实例活跃锁与进程存活校验，闲置守卫只处理托管实例，无法确认内核空闲时暂缓停机。高费率机型和超限时长需确认 |
 | **双端常驻流式控制台与无损中断** | 本机维持常驻有状态 Python 内核（保留变量与已加载模型），云端支持死内核自动重连自愈；双端支持流式输出、`!shell` / `%%bash` 魔法、Matplotlib 图表内联预览、运行中无损中断以及逐 Cell 运行 `.ipynb` |
 | **大文件分块与哈希增量同步** | 大文件按 4 MB 分块流式上传与拉取，项目目录按 SHA-256 清单增量同步并默认遵循 `.gitignore`；支持一次性任务自动关机前通过 `pull_artifacts` 先把远程权重或通配符产物拉回本机 |
-| **桌面软件 + MCP 双形态运行** | 支持编译为带独立图标的 Windows WebView2 桌面软件，也支持以 MCP 插件方式接入 Antigravity 侧边栏与 T3 Code 本地浏览器桥接（HttpOnly Cookie + Origin 防护） |
+| **桌面软件 + MCP 双形态运行** | 支持编译为带独立图标的 Windows WebView2 桌面软件，支持 Claude Code 和 Codex 的用户级 MCP 服务，也支持以 MCP 插件方式接入 Antigravity 侧边栏与 T3 Code 本地浏览器桥接（HttpOnly Cookie + Origin 防护） |
 
 > **计费与安全提示**：关闭浏览器或桌面窗口不会自动释放云端实例，结束任务前请在工作台点击「停机」并确认消耗速率归零；若指定 `pull_artifacts` 但未匹配到文件或下载失败，系统会取消自动关机以防产物丢失，请及时重试并手动停机。
 
@@ -58,7 +58,18 @@
 
 ### Windows x64 独立安装包
 
-已有 `ColabPilot-1.3.0-win-x64-Setup.exe` 时，可校验随附的 SHA-256 文件后双击安装，再从开始菜单打开 **ColabPilot 1.3.0**。内置后端 Python 运行环境，使用系统 WebView2。本地训练所需的 PyTorch、CUDA 和项目依赖需在自己的 Python 环境中配置。构建、卸载和回退见 [桌面版说明](desktop/README.md)。
+已有 `ColabPilot-1.4.0-win-x64-Setup.exe` 时，可校验随附的 SHA-256 文件后双击安装，再从开始菜单打开 **ColabPilot 1.4.0**。内置后端 Python 运行环境，使用系统 WebView2。本地训练所需的 PyTorch、CUDA 和项目依赖需在自己的 Python 环境中配置。构建、卸载和回退见 [桌面版说明](desktop/README.md)。
+
+### 接入 Claude Code 和 Codex
+
+打开工作台 **设置 → AI 客户端接入**，复制对应命令并在本机终端运行。新会话中输入「用 ColabPilot 查看显卡，不创建实例」。也可以从源码仓库根目录运行以下命令，每个客户端只需执行对应的一行。
+
+```sh
+uv --directory server run --locked python -I -X utf8 connect.py claude
+uv --directory server run --locked python -I -X utf8 connect.py codex
+```
+
+请先安装对应 CLI，并保留注册时的安装目录。两个客户端通过本机标准输入输出使用 20 个工具，包括选卡、执行、文件同步和实例管理。授权和设置请在工作台操作。注册对当前用户的各项目生效，请仅在可信项目中按需批准工具操作。[验证、更新和移除](docs/INSTALL_AGENT.md)
 
 ### 1. 作为 Antigravity / T3 Code MCP 插件安装
 

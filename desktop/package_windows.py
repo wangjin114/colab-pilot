@@ -47,7 +47,7 @@ def build(output, work):
     with ZipFile(payload, "w", compression=ZIP_DEFLATED, compresslevel=5) as z:
         for rel in ("plugin.json", "LICENSE", "assets/pricing_catalog.json", "ui/dist/dashboard.html"):
             z.write(ROOT / rel, rel)
-        for module in ("auth", "colab_client", "console_jobs", "executor", "local_gpu", "pricing",
+        for module in ("auth", "colab_client", "connect", "console_jobs", "executor", "local_gpu", "pricing",
                        "renewal", "router", "server", "settings", "sync", "updates", "watchdog", "web_bridge"):
             rel = f"server/{module}.py"
             z.write(ROOT / rel, rel)

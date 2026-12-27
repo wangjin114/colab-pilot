@@ -35,6 +35,7 @@ from auth import (  # noqa: E402
     switch_account,
 )
 from colab_client import BudgetGateError, ColabManager, _is_capacity_or_429_error, hardware_label  # noqa: E402
+from connect import CLIENTS, setup_commands  # noqa: E402
 from console_jobs import ConsoleJob, ConsoleJobManager  # noqa: E402
 from executor import CloudExecutor  # noqa: E402
 from local_gpu import (  # noqa: E402
@@ -99,6 +100,7 @@ MODEL_AND_APP_META = {"ui": {"visibility": ["model", "app"]}}
 APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 
 mcp = MCPServer("colab-pilot")
+CLI_CLIENT = ""
 
 
 async def _report_progress(
@@ -624,14 +626,23 @@ def collect_snapshot(
         "alerts": alerts,
         "update": update_info,
         "watchdog_events": settings.get("watchdog_events") or [],
+        "client_setup": setup_commands(),
         "console_history": settings.get("console_history") or [],
         "active_console_job": job_manager.get_recoverable_job_view(),
         "notice": grant_notice,
     }
 
 
+def _status_result(snap: dict[str, Any]) -> types.CallToolResult:
+    if CLI_CLIENT:
+        # Keep past code, pending jobs and setup commands out of CLI model context.
+        snap = {k: snap[k] for k in ("ok", "version", "timestamp", "local", "cloud", "accounts", "alerts")
+                if k in snap}
+    return _ok_result(format_snapshot_summary(snap), snap)
+
+
 def format_snapshot_summary(snap: dict[str, Any]) -> str:
-    lines: list[str] = [f"ColabPilot · 云算领航 v{snap.get('version', '1.3.0')}"]
+    lines: list[str] = [f"ColabPilot · 云算领航 v{snap.get('version', '1.4.0')}"]
     loc = snap.get("local") or {}
     p = loc.get("primary")
     py_env = loc.get("python_env") or {}
@@ -1318,17 +1329,26 @@ web_bridge = LocalWebBridge(html_provider=dashboard_html, tool_dispatcher=_dispa
     meta=PANE_META,
 )
 async def open_colab_pilot() -> types.CallToolResult:
+    if CLI_CLIENT:
+        return await open_web_dashboard()
     snap = await asyncio.to_thread(collect_snapshot)
-    return _ok_result(format_snapshot_summary(snap), snap)
+    return _status_result(snap)
 
 
 @mcp.tool(
     name="open_web_dashboard",
     title="在浏览器打开云算领航工作台",
-    description="按需启动本机 127.0.0.1 鉴权 Web 桥接并在浏览器打开 ColabPilot 可视化工作台（适用于 T3 Code 等终端/编辑器环境）。",
+    description="按需启动本机 127.0.0.1 鉴权 Web 桥接并在浏览器打开 ColabPilot 可视化工作台（适用于 Claude Code、Codex、T3 Code 等终端或编辑器）。",
     meta=MODEL_AND_APP_META,
 )
 async def open_web_dashboard(open_browser: bool = True) -> types.CallToolResult:
+    if CLI_CLIENT:
+        if not open_browser:
+            return _err_result("CLI 模式不返回带访问令牌的链接。请在本机请求打开工作台。")
+        result = await asyncio.to_thread(web_bridge.open_in_browser, True)
+        if not result.get("opened"):
+            return _err_result("未能打开本机浏览器，请从桌面版进入工作台。")
+        return _ok_result("已请求在本机浏览器打开 ColabPilot。", {"ok": True, "opened": True})
     res = await asyncio.to_thread(web_bridge.open_in_browser, open_browser)
     return _ok_result(f"ColabPilot 浏览器工作台已就绪：{res['url']} (自动打开={res['opened']})", res)
 
@@ -1346,7 +1366,7 @@ async def get_pilot_status(
     all_accounts: bool = False,
 ) -> types.CallToolResult:
     snap = await asyncio.to_thread(collect_snapshot, refresh_pricing, check_update, account, all_accounts)
-    return _ok_result(format_snapshot_summary(snap), snap)
+    return _status_result(snap)
 
 
 @mcp.tool(
@@ -1527,7 +1547,7 @@ async def interrupt_colab_kernel(session: str = "", account: str = "") -> types.
 @mcp.tool(
     name="stop_colab_runtime",
     title="关闭并释放云端服务器",
-    description="关闭并释放指定 Colab 实例（传空字符串或 'all' 释放当前账号下全部实例），立即停止计算单元计费并返回最新余额与消耗速率。",
+    description="关闭并释放指定 Colab 实例（Claude Code 和 Codex 必须指定 account 与具体 endpoint，其他客户端可传 all），立即停止计算单元计费并返回最新余额与消耗速率。",
     meta=MODEL_AND_APP_META,
 )
 async def stop_colab_runtime(
@@ -1541,7 +1561,7 @@ async def stop_colab_runtime(
             colab_manager.stop_runtime,
             endpoint_or_name,
             account,
-            guarded=guarded,
+            guarded=bool(CLI_CLIENT) or guarded,
             force=force,
         )
     except Exception as exc:
@@ -2206,10 +2226,18 @@ async def app_upload_file(
 
 
 def main() -> None:
+    global CLI_CLIENT
     parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--client", choices=CLIENTS, default="")
     parser.add_argument("--dashboard", action="store_true")
     parser.add_argument("--data-dir", dest="data_dir", default=None)
     args, _ = parser.parse_known_args()
+    CLI_CLIENT = args.client
+    if CLI_CLIENT:
+        # Terminal clients do not all enforce MCP Apps visibility metadata.
+        # The local web dashboard retains these actions through _dispatch_web_tool.
+        for name in ("app_update_settings", "app_colab_auth", "app_console_job", "app_upload_file"):
+            mcp.remove_tool(name)
     data_dir = args.data_dir or os.environ.get("COLAB_PILOT_DATA_DIR")
     if data_dir:
         set_data_dir(data_dir)

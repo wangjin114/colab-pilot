@@ -1696,6 +1696,12 @@ document.addEventListener("click", async (ev) => {
   } else if (action === "copy-artifact-dir") {
     const p = btn.dataset.path || "";
     if (p) await copyText(p, "artifact-dir", "已复制产物目录路径");
+  } else if (action === "copy-client-setup") {
+    const name = btn.dataset.client;
+    if (name === "claude" || name === "codex") {
+      const command = snapshot?.client_setup?.[name];
+      if (command) await copyText(command, `setup-${name}`, "已复制接入命令，请在本机终端执行");
+    }
   } else if (action === "copy-update-cmd") {
     const cmd = getUpdateCommand(snapshot?.local?.host_os);
     await copyText(cmd, "update-cmd", `已复制更新命令：${cmd}`);

@@ -97,6 +97,28 @@ export function renderUpdatePopup(snap: Snapshot, copiedKey: string | null = nul
   `;
 }
 
+export function renderClientSetup(snap: Snapshot): string {
+  const shell = snap.local.host_os === "Windows" ? "PowerShell" : "终端";
+  const rows = (["claude", "codex"] as const).map(id => {
+    const command = snap.client_setup?.[id];
+    if (!command) return "";
+    return `<div class="client-setup-entry"><div class="client-setup-row">
+      <strong>${id === "claude" ? "Claude Code" : "Codex"}</strong>
+      <button class="btn btn-sm" data-action="copy-client-setup" data-client="${id}">
+        ${ICONS.copy}<span>复制接入命令</span>
+      </button>
+    </div>
+    <details><summary class="muted">查看命令</summary><code>${esc(command)}</code></details></div>`;
+  }).join("");
+  if (!rows) return "";
+  return `<div class="settings-group client-setup">
+    <h3 class="settings-group-title">${ICONS.terminal}<span>AI 客户端接入</span></h3>
+    <p class="muted">安装对应 CLI 后，在本机 ${shell} 执行命令，再打开新会话。用户级服务可在各项目中执行本机代码、管理云端实例。</p>
+    ${rows}
+    <p class="muted">验证时输入「用 ColabPilot 查看显卡，不创建实例」。</p>
+  </div>`;
+}
+
 export function renderSettingsDrawer(snap: Snapshot, st: SettingsUiState): string {
   if (!st.drawerOpen) return "";
   const wdEvents = snap.watchdog_events || [];
@@ -115,6 +137,7 @@ export function renderSettingsDrawer(snap: Snapshot, st: SettingsUiState): strin
         </div>
 
         <div class="drawer-body">
+          ${renderClientSetup(snap)}
           <div class="settings-group">
             <h3 class="settings-group-title">${ICONS.sliders}<span>常规与账单周期</span></h3>
             <div class="form-grid">

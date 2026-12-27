@@ -17,7 +17,9 @@ sealed partial class Pilot
                 "document.querySelectorAll('.tab-btn').length===4 && " +
                 "document.querySelector('[data-tab=fleet]').click()===undefined && document.querySelector('.fleet') && " +
                 "document.querySelector('[data-tab=console]').click()===undefined && " +
-                "document.querySelector('.console-config') && document.querySelector('[data-action=con-run]'))");
+                "document.querySelector('.console-config') && document.querySelector('[data-action=con-run]') && " +
+                "document.querySelector('[data-action=open-settings]').click()===undefined && " +
+                "document.querySelectorAll('[data-action=copy-client-setup]').length===2)");
             if (result != "true") continue;
             Environment.ExitCode = 0;
             Close();
