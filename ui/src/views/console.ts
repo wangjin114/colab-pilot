@@ -1,5 +1,6 @@
 import { ICONS } from "../icons.js";
-import type { Snapshot } from "../types.js";
+import { renderMetrics, renderSteps } from "./progress.js";
+import type { Snapshot, RecoverableConsoleJob } from "../types.js";
 import { esc, formatBytes } from "./accounts.js";
 
 export interface ConsoleUiState {
@@ -11,6 +12,9 @@ export interface ConsoleUiState {
   pullArtifacts: string;
   confirmed: boolean;
   jobId: string | null;
+  job: RecoverableConsoleJob | null;
+  queueBusy: boolean;
+  reconnecting: boolean;
   jobStatus: string | null;
   elapsedSec: number;
   interrupting: boolean;
@@ -58,6 +62,10 @@ export function renderConsoleTab(snap: Snapshot, con: ConsoleUiState): string {
   const active = snap.cloud.assignments || [];
   const accounts = snap.accounts?.items || [];
   const isRunning = con.jobStatus === "starting" || con.jobStatus === "running";
+  const job = con.job;
+  const canQueue = !job?.read_only && job?.status === "running" && !job.interrupt_requested
+    && job.max_steps && (job.target === "local" || !job.auto_stop);
+  const full = job && (job.step || 1) + (job.queue?.length || 0) >= (job.max_steps || 0);
   const isLocalTarget = con.target === "local";
   const showAccountSelect = !isLocalTarget && (accounts.length > 1 || Boolean(con.account));
   const matchedConAcc = con.account
@@ -167,7 +175,8 @@ export function renderConsoleTab(snap: Snapshot, con: ConsoleUiState): string {
               }
             </div>
           </div>
-          <pre id="console-output-box" class="output-box">${esc(
+          <div id="console-metrics">${renderMetrics(exec)}</div>
+        <pre id="console-output-box" class="output-box">${esc(
             combinedText || (isRunning ? "等待实时输出流..." : "（无文本输出）")
           )}</pre>
           ${imagesHtml}
@@ -318,8 +327,9 @@ export function renderConsoleTab(snap: Snapshot, con: ConsoleUiState): string {
         </div>
       </div>
 
+      <fieldset class="console-config" ${isRunning ? "disabled" : ""}>
       <div class="flex-row">
-        <select class="select" id="con-target" style="flex:1;min-width:230px;">${targetOptions}</select>
+        <select class="select" id="con-target" style="flex:1;min-width:min(230px,100%);">${targetOptions}</select>
         ${
           showAccountSelect
             ? `<select class="select select-compact" id="con-account" title="选择本次云端执行的目标账号">
@@ -365,23 +375,28 @@ export function renderConsoleTab(snap: Snapshot, con: ConsoleUiState): string {
           : ""
       }
 
+      </fieldset>
       <div class="editor-frame">
         <textarea class="textarea" id="con-code" spellcheck="false" placeholder="输入 Python 代码、!shell 或 %%bash 脚本，按 Ctrl+Enter 流式运行...">${esc(
           con.code
         )}</textarea>
         <div class="editor-foot">
           <div class="flex-row">
-            <button class="btn btn-primary" data-action="con-run" ${isRunning ? "disabled" : ""}>
+            ${isRunning && canQueue
+              ? `<button class="btn btn-primary" data-action="con-enqueue" ${con.queueBusy || full || con.interrupting || con.reconnecting ? "disabled" : ""}>
+                  ${ICONS.play}<span>${full ? "队列已满" : "追加到当前会话"}</span>
+                </button>`
+              : `<button class="btn btn-primary" data-action="con-run" ${isRunning ? "disabled" : ""}>
               ${isRunning ? ICONS.refresh : ICONS.play}
               <span id="console-run-btn-label">${
                 isRunning ? `流式运行中 (${con.elapsedSec.toFixed(1)}s)...` : "运行代码 (Ctrl+Enter)"
               }</span>
-            </button>
+            </button>`}
             ${
               isRunning
-                ? `<button class="btn btn-danger" data-action="con-interrupt" ${con.interrupting ? "disabled" : ""}>
+                ? `<button class="btn btn-danger" data-action="con-interrupt" ${con.interrupting || job?.read_only ? "disabled" : ""}>
                     ${ICONS.stop}
-                    <span>${con.interrupting ? "正在发送中断..." : "中断执行（保留变量）"}</span>
+                    <span>${con.interrupting ? "正在发送中断..." : "中断并取消后续步骤"}</span>
                   </button>`
                 : isLocalTarget
                 ? `<button
@@ -393,10 +408,12 @@ export function renderConsoleTab(snap: Snapshot, con: ConsoleUiState): string {
                 : ""
             }
           </div>
-          <button class="btn btn-ghost btn-sm" data-action="con-clear-code" ${isRunning ? "disabled" : ""}>${ICONS.trash}<span>清空代码</span></button>
+          <button class="btn btn-ghost btn-sm" data-action="con-clear-code">${ICONS.trash}<span>清空代码</span></button>
         </div>
       </div>
 
+      ${con.reconnecting ? `<div class="banner banner-info">连接暂时中断，正在重新查询状态。请勿重复运行。</div>` : ""}
+      ${renderSteps(job)}
       ${outputSection}
     </section>
 

@@ -158,7 +158,7 @@ export interface CloudSnapshot {
   email: string | null;
   label: string;
   error: string | null;
-  usage: { balance: number | null; burn_rate_hourly: number; assignments_count: number } | null;
+  usage: { balance: number | null; burn_rate_hourly: number; assignments_count: number; usage_known?: boolean; inventory_known?: boolean } | null;
   renewal: RenewalInfo;
   expiring: ExpiringInfo | null;
   assignments: AssignmentItem[];
@@ -185,6 +185,11 @@ export interface AccountSummary {
   balance?: number | null;
   burn_rate?: number;
   assignments_count?: number;
+  assignments?: OtherAccountAssignment[];
+  eligible_gpus?: string[];
+  usage_known?: boolean;
+  inventory_known?: boolean;
+  cached?: boolean;
   expiring_units?: number | null;
   expiring_days?: number | null;
   error?: string | null;
@@ -209,6 +214,8 @@ export interface AccountsOverview {
     assignments_count: number;
     burn_rate: number;
     hardwares: string[];
+    usage_known?: boolean;
+    inventory_known?: boolean;
     assignments?: OtherAccountAssignment[];
   }>;
 }
@@ -248,6 +255,13 @@ export interface UpdateInfo {
 export interface RecoverableConsoleJob {
   ok: boolean;
   job_id: string;
+  step?: number;
+  max_steps?: number;
+  read_only?: boolean;
+  pending_count?: number;
+  queue?: Array<{ id: string; title: string }>;
+  completed_steps?: Array<{ title: string; seconds: number; output: string }>;
+  skipped?: number;
   code?: string;
   started_at?: string;
   target: "local" | "colab";

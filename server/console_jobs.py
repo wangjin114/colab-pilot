@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import os
-import subprocess
 import threading
 import time
 import uuid
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +25,7 @@ logger = logging.getLogger("colab-pilot.jobs")
 
 MAX_STREAM_CHARS = 32000
 MAX_RETAINED_JOBS = 20
+MAX_STEPS = 12
 JOB_TTL_SECONDS = 900.0
 
 
@@ -64,9 +65,12 @@ class ConsoleJob:
     interrupt_requested: bool = False
     finished_at: Optional[float] = None
     final_result: Optional[dict[str, Any]] = None
-    local_proc: Optional[subprocess.Popen[str]] = None
     dismissed: bool = False
     scope_dir: str = ""
+    pending: list[tuple[str, str]] = field(default_factory=list)
+    completed: list[dict[str, Any]] = field(default_factory=list)
+    skipped: int = 0
+    step_started: float = 0.0
 
 
 class ConsoleJobManager:
@@ -86,6 +90,7 @@ class ConsoleJobManager:
         self._persist = persist
         self._lock = threading.Lock()
         self._jobs: dict[str, ConsoleJob] = {}
+        self._write_lock = threading.Lock()
         self._last_ckpt_mono: float = 0.0
 
     def _checkpoint_path(self) -> Path:
@@ -115,8 +120,13 @@ class ConsoleJobManager:
             "errors": list(job.errors),
         }
         return {
-            "ok": job.error_message is None and job.status != "error",
+            "ok": job.error_message is None and job.status not in {"error", "interrupted"},
             "job_id": job.job_id,
+            "step": len(job.completed) + 1,
+            "max_steps": MAX_STEPS,
+            "completed_steps": list(job.completed),
+            "queue": [{"id": key, "title": src.splitlines()[0][:90]} for key, src in job.pending],
+            "skipped": job.skipped,
             "code": job.code,
             "started_at": job.started_wall_iso,
             "target": job.target,
@@ -135,8 +145,15 @@ class ConsoleJobManager:
     def _persist_job(self, job: ConsoleJob, *, force: bool = False) -> None:
         if not self._persist:
             return
+        with self._write_lock:
+            self._write_checkpoint(job, force)
+
+    def _write_checkpoint(self, job: ConsoleJob, force: bool) -> None:
         now_mono = time.monotonic()
         with self._lock:
+            if any(j is not job and j.started_at > job.started_at and j.scope_dir == job.scope_dir
+                   for j in self._jobs.values()):
+                return
             if not force and (now_mono - self._last_ckpt_mono) < 0.8:
                 return
             self._last_ckpt_mono = now_mono
@@ -146,6 +163,8 @@ class ConsoleJobManager:
                 "dismissed": job.dismissed,
                 **self._build_job_view_locked(job),
             }
+            # Pending source is memory-only. A checkpoint is never a work order.
+            payload["pending_count"] = len(payload.pop("queue"))
             ckpt_path = Path(job.scope_dir) / "console_job_checkpoint.json" if job.scope_dir else self._checkpoint_path()
         try:
             atomic_write_json(ckpt_path, payload)
@@ -171,6 +190,42 @@ class ConsoleJobManager:
             )
             while len(self._jobs) > MAX_RETAINED_JOBS and done_jobs:
                 self._jobs.pop(done_jobs.pop(0).job_id, None)
+
+    def _live_locked(self, job_id: str) -> ConsoleJob:
+        job = self._jobs.get(job_id)
+        if not job or job.scope_dir != self._current_scope() or job.finished_at is not None:
+            raise ValueError("该任务已结束或不属于当前服务")
+        return job
+
+    def enqueue(self, job_id: str, code: str) -> dict[str, Any]:
+        src = code.strip()
+        if not src or len(src) > 100_000:
+            raise ValueError("排队代码需为 1 至 100000 个字符")
+        with self._lock:
+            job = self._live_locked(job_id)
+            if job.interrupt_requested or job.status != "running":
+                raise ValueError("请等待任务进入运行状态")
+            if job.target == "colab" and (job.auto_stop or not job.endpoint or not job.account):
+                raise ValueError("自动关机任务或未确认实例不支持追加执行")
+            if 1 + len(job.completed) + len(job.pending) >= MAX_STEPS:
+                raise ValueError(f"单次任务最多 {MAX_STEPS} 步")
+            job.pending.append((uuid.uuid4().hex[:12], src))
+            view = self._build_job_view_locked(job)
+        self._persist_job(job, force=True)
+        return view
+
+    def dequeue(self, job_id: str, item_id: str) -> dict[str, Any]:
+        with self._lock:
+            job = self._live_locked(job_id)
+            for i, (key, _) in enumerate(job.pending):
+                if key == item_id:
+                    job.pending.pop(i)
+                    break
+            else:
+                raise ValueError("步骤已启动或已移除")
+            view = self._build_job_view_locked(job)
+        self._persist_job(job, force=True)
+        return view
 
     def start_job(
         self,
@@ -199,6 +254,7 @@ class ConsoleJobManager:
             job_id=uuid.uuid4().hex[:12],
             code=cleaned,
             started_at=now,
+            step_started=now,
             started_wall_iso=datetime.now(timezone.utc).isoformat(),
             target="local" if is_local else "colab",
             account=account,
@@ -213,6 +269,8 @@ class ConsoleJobManager:
         )
         with self._lock:
             self._prune_locked(now)
+            if any(j.scope_dir == job.scope_dir and j.finished_at is None for j in self._jobs.values()):
+                raise ValueError("当前控制台已有运行中的任务，请使用追加执行")
             self._jobs[job.job_id] = job
         self._persist_job(job, force=True)
 
@@ -247,6 +305,8 @@ class ConsoleJobManager:
 
         def _on_session_ready(s: Any, was_created: bool, account_id: str) -> None:
             with self._lock:
+                if job.completed and (was_created or account_id != job.account or s.endpoint != job.endpoint):
+                    raise RuntimeError("原账号或实例已变化，已停止排队执行")
                 job.status = "running"
                 job.account = account_id
                 job.session = s.name
@@ -255,74 +315,95 @@ class ConsoleJobManager:
                 job.auto_created = was_created
             self._persist_job(job, force=True)
 
-        def _on_local_proc(proc: subprocess.Popen[str]) -> None:
+        kernel = None
+
+        def _check_kernel(identity: Any) -> None:
+            nonlocal kernel
             with self._lock:
-                job.status = "running"
-                job.local_proc = proc
-            self._persist_job(job, force=True)
+                if job.interrupt_requested:
+                    raise RuntimeError("已取消执行")
+                if job.completed and (not kernel or kernel != identity):
+                    raise RuntimeError("原内核已断开或重启，已停止排队执行")
+                kernel = identity
+
+        def _run_step() -> dict[str, Any]:
+            if is_local:
+                with self._lock:
+                    job.status = "running"
+                return execute_local_python(
+                    code=job.code, timeout=timeout, include_image_preview=True,
+                    output_hook=_on_output, stateful=True, session=local_sess,
+                    kernel_guard=_check_kernel,
+                )
+            follow = bool(job.completed)
+            return self._executor.run_code(
+                code=job.code,
+                session=job.endpoint if follow else session,
+                accelerator="" if follow else accelerator,
+                high_mem=high_mem,
+                auto_create=False if follow else auto_create,
+                auto_stop=False if follow else auto_stop,
+                timeout=timeout,
+                include_image_preview=True,
+                output_hook=_on_output,
+                on_session_ready=_on_session_ready,
+                account=job.account if follow else account,
+                confirmed=False if follow else confirmed,
+                pull_artifacts=None if follow else pull_artifacts,
+                local_artifact_dir=local_artifact_dir,
+                kernel_guard=_check_kernel,
+            )
 
         def _worker() -> None:
-            try:
-                if is_local:
-                    with self._lock:
-                        if job.status == "starting":
-                            job.status = "running"
-                    res = execute_local_python(
-                        code=cleaned,
-                        timeout=timeout,
-                        include_image_preview=True,
-                        output_hook=_on_output,
-                        on_proc_started=_on_local_proc,
-                        stateful=True,
-                        session=local_sess,
-                    )
-                else:
-                    res = self._executor.run_code(
-                        code=cleaned,
-                        session=session,
-                        accelerator=accelerator,
-                        high_mem=high_mem,
-                        auto_create=auto_create,
-                        auto_stop=auto_stop,
-                        timeout=timeout,
-                        include_image_preview=True,
-                        output_hook=_on_output,
-                        on_session_ready=_on_session_ready,
-                        account=account,
-                        confirmed=confirmed,
-                        pull_artifacts=pull_artifacts,
-                        local_artifact_dir=local_artifact_dir,
-                    )
+            while True:
+                try:
+                    res = _run_step()
+                except Exception as exc:
+                    res = {"ok": False, "error": str(exc)}
                 with self._lock:
-                    job.session = res.get("session") or job.session
-                    job.endpoint = res.get("endpoint") or job.endpoint
-                    job.hardware = res.get("hardware") or job.hardware
-                    job.shape = res.get("shape") or job.shape
-                    job.auto_created = bool(res.get("auto_created", job.auto_created))
-                    job.stdout = res.get("stdout", job.stdout)
-                    job.stderr = res.get("stderr", job.stderr)
-                    job.display = res.get("display", job.display)
-                    job.errors = res.get("errors") or []
-                    job.images = res.get("images") or []
-                    job.image_previews = res.get("image_previews") or []
-                    job.final_result = res
-                    job.finished_at = time.monotonic()
-                    if job.interrupt_requested and not res.get("ok"):
+                    now = time.monotonic()
+                    job.error_message = res.get("error")
+                    job.status = "done" if res.get("ok") else "error"
+                    if job.interrupt_requested and (not res.get("ok") or job.skipped):
                         job.status = "interrupted"
+                    if not job.error_message:
+                        job.final_result = res
+                        job.session = res.get("session") or job.session
+                        job.endpoint = res.get("endpoint") or job.endpoint
+                        job.hardware = res.get("hardware") or job.hardware
+                        job.shape = res.get("shape") or job.shape
+                        job.auto_created = bool(res.get("auto_created", job.auto_created))
+                    ended = copy(job)
+                    ended.pending = []
+                    ended.completed = list(job.completed)
+                    ended.started_at = job.step_started
+                    ended.finished_at = now
+                    advance = job.status == "done" and bool(job.pending)
+                    if advance:
+                        text = "\n".join(str(res[k]) for k in ("stdout", "display", "stderr") if res.get(k))
+                        job.completed.append({
+                            "title": job.code.splitlines()[0][:90],
+                            "seconds": round(now - job.step_started, 2),
+                            "output": _append_capped("", text, 4096),
+                        })
+                        _, job.code = job.pending.pop(0)
+                        job.step_started = now
+                        job.status = "starting"
+                        job.stdout = job.stderr = job.display = ""
+                        job.errors = []
+                        job.final_result = None
                     else:
-                        job.status = "done" if res.get("ok") else "error"
-            except Exception as exc:
-                with self._lock:
-                    job.error_message = str(exc)
-                    job.finished_at = time.monotonic()
-                    job.status = "interrupted" if job.interrupt_requested else "error"
-            finally:
+                        job.skipped += len(job.pending)
+                        job.pending.clear()
+                        job.finished_at = now
                 self._persist_job(job, force=True)
                 if self._on_finished is not None:
                     try:
-                        self._on_finished(job)
+                        self._on_finished(ended)
                     except Exception:
-                        pass
+                        logger.exception("Could not save console history")
+                if not advance:
+                    break
 
         threading.Thread(target=_worker, daemon=True).start()
         return self.get_job_view(job.job_id)
@@ -330,7 +411,7 @@ class ConsoleJobManager:
     def get_job_view(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is not None:
+            if job is not None and job.scope_dir == self._current_scope():
                 return self._build_job_view_locked(job)
         if self._persist:
             rec = self.get_recoverable_job_view()
@@ -385,6 +466,7 @@ class ConsoleJobManager:
                     str(raw.get("error") or "").strip()
                     or "本地服务已重启，前次控制台实时流已断开；已恢复代码与断连前输出（若为云端任务，可在算力总览查看实例状态）"
                 )
+                view["skipped"] = view.get("skipped", 0) + view.pop("pending_count", 0)
                 exec_obj = dict(raw.get("execution") or {})
                 errs = list(exec_obj.get("errors") or [])
                 if not errs:
@@ -401,7 +483,8 @@ class ConsoleJobManager:
                     "recovered": True,
                     "recovered_after_restart": True,
                 }
-            return {**view, "recovered": True}
+            # Only the process owning the worker can change its queue or interrupt it.
+            return {**view, "recovered": True, "read_only": True}
 
         if age <= JOB_TTL_SECONDS:
             return {**view, "recovered": True}
@@ -432,15 +515,18 @@ class ConsoleJobManager:
     def interrupt_job(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is None:
+            if job is None or job.scope_dir != self._current_scope():
                 raise KeyError(f"未找到控制台任务：{job_id}")
             if job.finished_at is not None:
                 return {"ok": True, "job_id": job.job_id, "status": job.status, "already_finished": True}
             job.interrupt_requested = True
+            job.skipped += len(job.pending)
+            job.pending.clear()
+            if job.status == "starting" and job.completed:
+                return {"ok": True, "job_id": job_id, "interrupt_requested": True}
             is_local = job.target == "local"
-            proc = job.local_proc
             local_sess = job.session or "local"
-            target_ep = job.endpoint or job.session
+            target_ep = job.endpoint
             job_acc = job.account
 
         if is_local:
@@ -454,9 +540,6 @@ class ConsoleJobManager:
                     "interrupt_requested": True,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 }
-            if proc is not None and proc.poll() is None:
-                proc.terminate()
-                return {"ok": True, "job_id": job_id, "target": "local", "interrupt_requested": True}
             raise RuntimeError("本地任务进程正在初始化中，请稍候重试")
 
         if not target_ep:

@@ -25,7 +25,7 @@ def main():
         while time.monotonic() < linger_deadline and (
             server.job_manager.has_running_jobs() or server.has_guarded_active_runtimes()
         ):
-            time.sleep(5)
+            time.sleep(30)
     finally:
         server.watchdog.stop()
         server.web_bridge.shutdown()

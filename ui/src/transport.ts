@@ -32,7 +32,7 @@ export class WorkbenchTransport {
       return;
     }
 
-    const app = new App({ name: "ColabPilot", version: "1.1.1" }, {});
+    const app = new App({ name: "ColabPilot", version: "1.3.0" }, {});
     this.app = app;
 
     app.ontoolresult = (result: any) => {
@@ -75,7 +75,7 @@ export class WorkbenchTransport {
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
-      if (data && data.ok === false && data.error && !data.requires_confirmation) {
+      if (data && data.ok === false && data.error && !data.requires_confirmation && !(name === "app_console_job" && data.job_id && data.finished)) {
         throw new Error(String(data.error));
       }
       return data;

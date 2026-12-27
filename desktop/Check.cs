@@ -14,7 +14,10 @@ sealed partial class Pilot
             var result = await web.CoreWebView2.ExecuteScriptAsync(
                 "Boolean(location.hostname==='127.0.0.1' && !location.search && " +
                 "document.querySelector('.instrument-grid') && document.querySelector('.brand-logo-svg #cp-core') && " +
-                "document.querySelectorAll('.tab-btn').length===3)");
+                "document.querySelectorAll('.tab-btn').length===4 && " +
+                "document.querySelector('[data-tab=fleet]').click()===undefined && document.querySelector('.fleet') && " +
+                "document.querySelector('[data-tab=console]').click()===undefined && " +
+                "document.querySelector('.console-config') && document.querySelector('[data-action=con-run]'))");
             if (result != "true") continue;
             Environment.ExitCode = 0;
             Close();

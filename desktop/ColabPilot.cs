@@ -12,7 +12,7 @@ using Microsoft.Web.WebView2.Core;
 
 [assembly: AssemblyTitle("ColabPilot")]
 [assembly: AssemblyProduct("ColabPilot")]
-[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
 
 sealed partial class Pilot : Form
 {
@@ -151,20 +151,21 @@ sealed partial class Pilot : Form
     async void RequestExit()
     {
         if (exiting || IsDisposed) return;
-        bool hasActiveWork = false;
+        bool hasActiveWork = true;
         try
         {
             if (web.CoreWebView2 != null)
             {
                 var probe = web.CoreWebView2.ExecuteScriptAsync(
-                    "Boolean(window.__CPILOT_GUARD_STATE__ && " +
+                    "Boolean(!window.__CPILOT_GUARD_STATE__ || window.__CPILOT_GUARD_STATE__.uncertain || " +
+                    "!(Date.now() - window.__CPILOT_GUARD_STATE__.checkedAt < 90000) || " +
                     "(window.__CPILOT_GUARD_STATE__.activeVms > 0 || " +
                     "window.__CPILOT_GUARD_STATE__.burnRate > 0 || " +
                     "window.__CPILOT_GUARD_STATE__.jobRunning))"
                 );
-                if (await Task.WhenAny(probe, Task.Delay(800)) == probe && (await probe) == "true")
+                if (await Task.WhenAny(probe, Task.Delay(800)) == probe && (await probe) == "false")
                 {
-                    hasActiveWork = true;
+                    hasActiveWork = false;
                 }
             }
         }
@@ -175,8 +176,8 @@ sealed partial class Pilot : Form
             RestoreWindow();
             var choice = MessageBox.Show(
                 this,
-                "检测到当前仍有云端计费实例或正在运行的控制台任务。\n\n" +
-                "退出窗口后，后台闲置看门狗仍会继续守护由 ColabPilot 创建的实例；外部手动开启的实例不会自动停机。\n\n" +
+                "仍有活跃任务、云端计费，或最近未能确认全部账号的状态。\n\n" +
+                "退出后，已启用的闲置守卫最多保留 4 小时。断网或授权失效时可能无法停机。外部实例请手动释放。\n\n" +
                 "确定要退出 ColabPilot 窗口吗？",
                 Text,
                 MessageBoxButtons.YesNo,
@@ -197,11 +198,21 @@ sealed partial class Pilot : Form
             var dir = Application.StartupPath;
             var server = Path.GetFullPath(Path.Combine(dir, @"..\server"));
             host.StartInfo = new ProcessStartInfo {
-                FileName = Path.Combine(server, @".venv\Scripts\python.exe"),
+                FileName = File.Exists(Path.Combine(dir, @"runtime\python.exe"))
+                    ? Path.Combine(dir, @"runtime\python.exe")
+                    : Path.Combine(server, @".venv\Scripts\python.exe"),
                 Arguments = "-I -X utf8 -u \"" + Path.Combine(dir, "host.py") + "\"",
                 WorkingDirectory = server, UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardInput = true, RedirectStandardOutput = true
             };
+#if CHECK
+            var testData = Path.Combine(Path.GetTempPath(), "CP-Check-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(testData);
+            File.WriteAllText(Path.Combine(testData, "settings.json"),
+                @"{""legacy_account_migrated"":true,""preferences"":{""auto_check_updates"":false,""poll_interval_seconds"":0}}");
+            host.StartInfo.EnvironmentVariables["COLAB_PILOT_DATA_DIR"] = testData;
+            host.StartInfo.EnvironmentVariables["COLAB_PILOT_PRICING_URL"] = "off";
+#endif
             started = host.Start();
             var line = host.StandardOutput.ReadLineAsync();
             if (await Task.WhenAny(line, Task.Delay(30000)) != line) throw new TimeoutException();
@@ -213,6 +224,9 @@ sealed partial class Pilot : Form
             var origin = url.GetLeftPart(UriPartial.Authority);
             var profile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                                       "ColabPilot", "WebView");
+#if CHECK
+            profile = Path.Combine(testData, "WebView");
+#endif
             web.CreationProperties = new CoreWebView2CreationProperties {
                 UserDataFolder = profile, IsInPrivateModeEnabled = true
             };

@@ -172,6 +172,7 @@ class CloudExecutor:
         *,
         label: str = "code",
         allow_retry: bool = True,
+        kernel_guard: Optional[Callable[[Any], None]] = None,
     ) -> list[dict[str, Any]]:
         s, account_id = self.manager.refresh_token_if_needed(s, account=account_id)
         store = open_state_store(account_id)
@@ -184,9 +185,13 @@ class CloudExecutor:
                 self.manager.watchdog.set_busy(s.endpoint, True, account_id)
             try:
                 def _run_once(cur_s: SessionState) -> list[dict[str, Any]]:
+                    if kernel_guard:
+                        kernel_guard(cur_s.kernel_id)
                     was_fresh = not bool(cur_s.kernel_id)
 
                     def on_k(kid: str) -> None:
+                        if kernel_guard:
+                            kernel_guard(kid)
                         cur_s.kernel_id = kid
                         store.add(cur_s)
 
@@ -260,6 +265,7 @@ class CloudExecutor:
         env: Optional[dict[str, str]] = None,
         output_hook: Optional[Callable[[dict[str, Any]], None]] = None,
         on_session_ready: Optional[Callable[[SessionState, bool, str], None]] = None,
+        kernel_guard: Optional[Callable[[Any], None]] = None,
         account: str = "",
         pull_artifacts: Optional[list[str]] = None,
         local_artifact_dir: str = "",
@@ -312,6 +318,8 @@ class CloudExecutor:
                         timeout=timeout,
                         output_hook=output_hook,
                         label=Path(file_path).name if file_path else "code",
+                        kernel_guard=kernel_guard,
+                        allow_retry=kernel_guard is None,
                     )
                 else:
                     raw = self._execute_on_session(s, aid, src, timeout=timeout, output_hook=output_hook)

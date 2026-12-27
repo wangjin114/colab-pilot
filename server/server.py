@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import math
 import os
 import sys
 import threading
@@ -203,9 +204,13 @@ def has_guarded_active_runtimes() -> bool:
     if not any(isinstance(v, dict) and v.get("managed") is True for v in activities.values()):
         return False
     try:
-        return len(_watchdog_list_active_across_accounts()) > 0
+        if _watchdog_list_active_across_accounts():
+            return True
     except Exception:
-        return False
+        return True
+    # Only a successful inventory prunes managed records. An unavailable account
+    # keeps the host alive within its existing deadline, never authorizes a stop.
+    return any(v.get("managed") is True for v in get_runtime_activities().values())
 
 
 def _watchdog_stop_endpoint(endpoint: str, account_id: str) -> Any:
@@ -316,72 +321,138 @@ job_manager = ConsoleJobManager(
 )
 
 
+def _cu_number(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return round(number, 2) if math.isfinite(number) else None
+
+
+def _read_account(session, client, aid: str, timeout: float) -> dict[str, Any]:
+    # Billing and VM listings fail independently. Keep either successful observation.
+    usage, assignments, errors = {}, [], []
+    try:
+        usage = fetch_raw_ccu_info(session, timeout=timeout)
+        if not isinstance(usage, dict):
+            usage = {}
+    except Exception:
+        errors.append("无法读取算力用量")
+    rate = _cu_number(usage.get("consumptionRateHourly"))
+    balance = _cu_number(usage.get("currentBalance"))
+    inventory_known = False
+    try:
+        assignments = colab_manager.list_assignments_data(client, aid)
+        inventory_known = True
+    except Exception:
+        errors.append("无法读取实例列表")
+
+    def models(field: str) -> list[str]:
+        values = usage.get(field)
+        return [g.upper() for g in values if isinstance(g, str)] if isinstance(values, list) else []
+
+    return {
+        "authenticated": True,
+        "error": "，".join(errors) or None,
+        "usage_known": rate is not None,
+        "inventory_known": inventory_known,
+        "balance": balance,
+        "burn_rate": rate or 0.0,  # numeric compatibility with older panels
+        "assignments": assignments,
+        "assignments_count": len(assignments),
+        "eligible_gpus": models("eligibleGpus"),
+        "ineligible_gpus": models("ineligibleGpus"),
+        "eligible_tpus": models("eligibleTpus"),
+    }
+
+
+def _unavailable(entry, error):
+    return {**entry, "authenticated": False, "error": error or "请重新授权",
+            "balance": None, "burn_rate": 0.0, "usage_known": False, "inventory_known": False,
+            "assignments_count": 0, "assignments": [], "eligible_gpus": [],
+            "expiring_units": None, "expiring_days": None}
+
+
 def _probe_single_account_brief(account_entry: dict[str, Any], force: bool = False) -> dict[str, Any]:
     aid = str(account_entry["account_id"])
     now = time.monotonic()
-    if not force:
-        with _accounts_cache_lock:
-            cached = _accounts_cache.get(aid)
-            if cached and (now - cached[0]) < OTHER_ACCOUNTS_CACHE_TTL_SEC:
-                return {**cached[1], "is_active": account_entry.get("is_active", False), "label": account_entry.get("label", "")}
-
-    creds, err, _ = load_credentials_for_account(aid)
-    settings = load_settings()
-    bucket = get_account_bucket(settings, aid)
-    if creds is None:
-        summary = {
-            **account_entry,
-            "authenticated": False,
-            "error": err,
-            "balance": bucket.get("last_seen_balance"),
-            "burn_rate": 0.0,
-            "assignments_count": 0,
-            "assignments": [],
-            "eligible_gpus": [],
-            "expiring_units": None,
-            "expiring_days": None,
-        }
-        return summary
-
+    with _accounts_cache_lock:
+        cached = _accounts_cache.get(aid)
+        if not force and cached and now - cached[0] < OTHER_ACCOUNTS_CACHE_TTL_SEC:
+            return {**cached[1], **account_entry, "cached": True}
+        _accounts_cache.pop(aid, None)
     try:
+        creds, err, _ = load_credentials_for_account(aid)
+        if creds is None:
+            return _unavailable(account_entry, err)
         session, client = create_colab_client(creds)
-        ccu = fetch_raw_ccu_info(session, timeout=6.0)
-        assignments = colab_manager.list_assignments_data(client, aid)
-        bal = ccu.get("currentBalance")
-        bal_f = round(float(bal), 2) if bal is not None else None
-        burn_f = round(float(ccu.get("consumptionRateHourly") or 0.0), 2)
-        if bal_f is not None:
-            settings, _ = update_balance_tracking(bal_f, account_id=aid)
-            bucket = get_account_bucket(settings, aid)
-        exp = compute_expiring_info(bucket, bal_f)
-        summary = {
-            **account_entry,
-            "authenticated": True,
-            "error": None,
-            "balance": bal_f,
-            "burn_rate": burn_f,
-            "assignments_count": len(assignments),
-            "assignments": assignments,
-            "eligible_gpus": [str(g).upper() for g in (ccu.get("eligibleGpus") or [])],
-            "expiring_units": exp["units"] if exp else None,
-            "expiring_days": exp["days_until_expiry"] if exp else None,
-        }
+    except Exception:
+        return _unavailable(account_entry, "账号连接失败")
+    summary = {**account_entry, **_read_account(session, client, aid, 6.0)}
+    balance = summary["balance"]
+    if balance is not None:
+        settings, _ = update_balance_tracking(balance, account_id=aid)
+        exp = compute_expiring_info(get_account_bucket(settings, aid), balance)
+        summary.update(expiring_units=exp["units"] if exp else None,
+                       expiring_days=exp["days_until_expiry"] if exp else None)
+    if not summary["error"] and summary["usage_known"] and balance is not None:
         with _accounts_cache_lock:
             _accounts_cache[aid] = (now, summary)
-        return summary
-    except Exception as exc:
-        return {
-            **account_entry,
-            "authenticated": True,
-            "error": str(exc),
-            "balance": bucket.get("last_seen_balance"),
-            "burn_rate": 0.0,
-            "assignments_count": 0,
-            "assignments": [],
-            "eligible_gpus": [],
-            "expiring_units": None,
-            "expiring_days": None,
+    return summary
+
+
+def _account_overview(settings, aid, cur_summary, all_accounts):
+    reg_accounts = list_registered_accounts(settings)
+    others = [r for r in reg_accounts if r["account_id"] != aid]
+    other_summaries: list[dict[str, Any]] = []
+    if others:
+        with ThreadPoolExecutor(max_workers=min(4, len(others))) as pool:
+            futs = [pool.submit(_probe_single_account_brief, item, all_accounts) for item in others]
+            other_summaries = [f.result() for f in futs]
+
+    all_items: list[dict[str, Any]] = []
+    by_id = {s["account_id"]: s for s in other_summaries}
+    if cur_summary:
+        by_id[aid] = cur_summary
+    for r in reg_accounts:
+        all_items.append(by_id.get(r["account_id"], r))
+    if cur_summary and aid not in {r["account_id"] for r in reg_accounts}:
+        all_items.append(cur_summary)
+
+    other_burning = [
+        {
+            "account_id": s["account_id"],
+            "email": s.get("email") or s["account_id"],
+            "label": s.get("label") or "",
+            "assignments_count": s.get("assignments_count") or 0,
+            "burn_rate": s.get("burn_rate") or 0.0,
+            "usage_known": s.get("usage_known", False),
+            "inventory_known": s.get("inventory_known", False),
+            "hardwares": [a.get("hardware", "CPU") for a in (s.get("assignments") or [])],
+            "assignments": [
+                {
+                    "endpoint": str(a.get("endpoint") or ""),
+                    "name": str(a.get("name") or a.get("endpoint") or ""),
+                    "hardware": str(a.get("hardware") or "CPU"),
+                    "shape": str(a.get("shape") or "Standard"),
+                    "kernel_status": str(a.get("kernel_status") or "ready"),
+                }
+                for a in (s.get("assignments") or [])
+                if a.get("endpoint")
+            ],
         }
+        for s in other_summaries
+        if (s.get("assignments_count") or 0) > 0 or (s.get("burn_rate") or 0.0) > 0.0
+    ]
+
+    return {
+        "active_account": get_active_account_id(settings) or aid,
+        "total_accounts": len(all_items),
+        "items": all_items,
+        "other_burning_accounts": other_burning,
+    }
 
 
 def collect_cloud_and_accounts(
@@ -389,14 +460,23 @@ def collect_cloud_and_accounts(
     account: str = "",
     all_accounts: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], Optional[str]]:
-    creds, err, target_aid = load_credentials_for_account(account)
+    try:
+        creds, err, target_aid = load_credentials_for_account(account)
+        if creds is not None:
+            session, client = create_colab_client(creds)
+    except Exception:
+        creds, err = None, "账号连接失败"
+        target_aid = account or get_active_account_id(load_settings())
     settings = load_settings()
     raw_cat, pricing_meta = load_pricing_catalog(force_remote=refresh_pricing, settings=settings)
 
     if creds is None:
         merged_cat, obs_cnt = build_merged_catalog(raw_cat, pricing_meta["source"], settings, [], [], [], None)
         pricing_meta["observed_count"] = obs_cnt
-        reg = list_registered_accounts(settings)
+        entry = next((r for r in list_registered_accounts(settings) if r["account_id"] == target_aid), None)
+        if entry:
+            _invalidate_accounts_cache(target_aid)
+        overview = _account_overview(settings, target_aid, _unavailable(entry, err) if entry else None, all_accounts)
         return (
             {
                 "authenticated": False,
@@ -414,47 +494,27 @@ def collect_cloud_and_accounts(
                 "catalog": merged_cat,
                 "pricing_meta": pricing_meta,
             },
-            {
-                "active_account": get_active_account_id(settings),
-                "total_accounts": len(reg),
-                "items": reg,
-                "other_burning_accounts": [],
-            },
+            overview,
             None,
         )
 
-    session, client = create_colab_client(creds)
     aid = target_aid or get_active_account_id(settings) or "default"
     bucket = get_account_bucket(settings, aid)
-    email = get_user_email(creds) or bucket.get("email") or aid
+    email = bucket.get("email") or get_user_email(creds) or aid
 
-    ccu_raw: dict[str, Any] = {}
-    cloud_err: Optional[str] = None
-    try:
-        ccu_raw = fetch_raw_ccu_info(session)
-    except Exception as exc:
-        cloud_err = str(exc)
-
-    assignments: list[dict[str, Any]] = []
-    try:
-        assignments = colab_manager.list_assignments_data(client, aid)
-    except Exception as exc:
-        cloud_err = cloud_err or str(exc)
-
-    bal_raw = ccu_raw.get("currentBalance")
-    burn_raw = ccu_raw.get("consumptionRateHourly")
-    balance_f = round(float(bal_raw), 2) if bal_raw is not None else None
-    burn_f = round(float(burn_raw), 2) if burn_raw is not None else 0.0
-    elig_gpus = [str(g).upper() for g in (ccu_raw.get("eligibleGpus") or [])]
-    inelig_gpus = [str(g).upper() for g in (ccu_raw.get("ineligibleGpus") or [])]
-    elig_tpus = [str(t).upper() for t in (ccu_raw.get("eligibleTpus") or [])]
+    observed = _read_account(session, client, aid, 10.0)
+    cloud_err = observed["error"]
+    assignments = observed["assignments"]
+    balance_f, burn_f = observed["balance"], observed["burn_rate"]
+    elig_gpus, inelig_gpus = observed["eligible_gpus"], observed["ineligible_gpus"]
+    elig_tpus = observed["eligible_tpus"]
 
     grant_notice: Optional[str] = None
     if balance_f is not None:
         settings, grant_notice = update_balance_tracking(balance_f, account_id=aid)
         bucket = get_account_bucket(settings, aid)
 
-    if assignments and burn_f is not None:
+    if assignments and observed["usage_known"]:
         obs_updated = observe_live_rate(assignments, burn_f)
         if obs_updated is not None:
             settings = obs_updated
@@ -495,59 +555,16 @@ def collect_cloud_and_accounts(
         "is_active": aid == active_global,
         "billing_day": bucket.get("billing_day"),
         "monthly_grant_units": bucket.get("monthly_grant_units") or 100,
-        "authenticated": True,
-        "error": cloud_err,
-        "balance": balance_f,
-        "burn_rate": burn_f,
-        "assignments_count": len(assignments),
-        "assignments": assignments,
-        "eligible_gpus": elig_gpus,
+        **observed,
         "expiring_units": expiring["units"] if expiring else None,
         "expiring_days": expiring["days_until_expiry"] if expiring else None,
     }
     with _accounts_cache_lock:
-        _accounts_cache[aid] = (time.monotonic(), cur_summary)
+        _accounts_cache.pop(aid, None)
+        if not cloud_err and observed["usage_known"] and balance_f is not None:
+            _accounts_cache[aid] = (time.monotonic(), cur_summary)
 
-    # Probe other connected accounts for cross-account burn protection and pool routing
-    reg_accounts = list_registered_accounts(settings)
-    others = [r for r in reg_accounts if r["account_id"] != aid]
-    other_summaries: list[dict[str, Any]] = []
-    if others:
-        with ThreadPoolExecutor(max_workers=min(4, len(others))) as pool:
-            futs = [pool.submit(_probe_single_account_brief, item, all_accounts) for item in others]
-            other_summaries = [f.result() for f in futs]
-
-    all_items: list[dict[str, Any]] = []
-    by_id = {aid: cur_summary, **{s["account_id"]: s for s in other_summaries}}
-    for r in reg_accounts:
-        all_items.append(by_id.get(r["account_id"], r))
-    if not all_items:
-        all_items.append(cur_summary)
-
-    other_burning = [
-        {
-            "account_id": s["account_id"],
-            "email": s.get("email") or s["account_id"],
-            "label": s.get("label") or "",
-            "assignments_count": s.get("assignments_count") or 0,
-            "burn_rate": s.get("burn_rate") or 0.0,
-            "hardwares": [a.get("hardware", "CPU") for a in (s.get("assignments") or [])],
-            "assignments": [
-                {
-                    "endpoint": str(a.get("endpoint") or ""),
-                    "name": str(a.get("name") or a.get("endpoint") or ""),
-                    "hardware": str(a.get("hardware") or "CPU"),
-                    "shape": str(a.get("shape") or "Standard"),
-                    "kernel_status": str(a.get("kernel_status") or "ready"),
-                }
-                for a in (s.get("assignments") or [])
-                if a.get("endpoint")
-            ],
-        }
-        for s in other_summaries
-        if (s.get("assignments_count") or 0) > 0 or (s.get("burn_rate") or 0.0) > 0.0
-    ]
-
+    accounts_overview = _account_overview(settings, aid, cur_summary, all_accounts)
     cloud_data = {
         "authenticated": True,
         "account_id": aid,
@@ -557,6 +574,8 @@ def collect_cloud_and_accounts(
         "usage": {
             "balance": balance_f,
             "burn_rate_hourly": burn_f,
+            "usage_known": observed["usage_known"],
+            "inventory_known": observed["inventory_known"],
             "assignments_count": len(assignments),
         },
         "renewal": renewal,
@@ -567,12 +586,6 @@ def collect_cloud_and_accounts(
         "eligible_tpus": elig_tpus,
         "catalog": merged_cat,
         "pricing_meta": pricing_meta,
-    }
-    accounts_overview = {
-        "active_account": active_global or aid,
-        "total_accounts": len(all_items),
-        "items": all_items,
-        "other_burning_accounts": other_burning,
     }
     return cloud_data, accounts_overview, grant_notice
 
@@ -618,7 +631,7 @@ def collect_snapshot(
 
 
 def format_snapshot_summary(snap: dict[str, Any]) -> str:
-    lines: list[str] = [f"ColabPilot · 云算领航 v{snap.get('version', '1.1.1')}"]
+    lines: list[str] = [f"ColabPilot · 云算领航 v{snap.get('version', '1.3.0')}"]
     loc = snap.get("local") or {}
     p = loc.get("primary")
     py_env = loc.get("python_env") or {}
@@ -639,10 +652,11 @@ def format_snapshot_summary(snap: dict[str, Any]) -> str:
         usage = cloud.get("usage") or {}
         bal = f"{usage['balance']:.2f} CU" if usage.get("balance") is not None else "未知"
         disp = f"{cloud['label']} ({cloud['email']})" if cloud.get("label") else (cloud.get("email") or "已登录")
+        rate = "未知" if usage.get("usage_known") is False else f"{usage.get('burn_rate_hourly', 0.0):.2f} CU/hr"
         exp = cloud.get("expiring")
         exp_str = f" | 最近到期 {exp['units']:.2f} CU ({exp['days_until_expiry']} 天后 {exp['expires_at']})" if exp else ""
         lines.append(
-            f"当前 Colab 账号 [{disp}]: 余额 {bal} | 消耗速率 {usage.get('burn_rate_hourly', 0.0):.2f} CU/hr{exp_str} "
+            f"当前 Colab 账号 [{disp}]: 余额 {bal} | 消耗速率 {rate}{exp_str} "
             f"| 可用 GPU: {', '.join(cloud.get('eligible_gpus') or []) or '无'}"
         )
         for a in cloud.get("assignments") or []:
@@ -652,16 +666,19 @@ def format_snapshot_summary(snap: dict[str, Any]) -> str:
                 f"| 空闲 {wd.get('idle_minutes', 0)}m / 自动关机 {wd.get('auto_stop_minutes', 20)}m"
             )
         if not (cloud.get("assignments") or []):
-            lines.append("  活跃实例: 0 台")
+            lines.append("  活跃实例: 未知" if usage.get("inventory_known") is False else "  活跃实例: 0 台")
     else:
         lines.append(f"Google Colab: 未登录 ({cloud.get('error') or '请在面板完成 OAuth 授权'})")
 
     others = (snap.get("accounts") or {}).get("other_burning_accounts") or []
     if others:
         for ob in others:
-            lines.append(
-                f"  [跨账号预警] 非当前账号 {ob.get('label') or ob['email']} 有 {ob['assignments_count']} 台实例正在消耗 {ob['burn_rate']:.2f} CU/hr！"
-            )
+            count = "未知" if ob.get("inventory_known") is False else str(ob["assignments_count"])
+            rate = "未知" if ob.get("usage_known") is False else f"{ob['burn_rate']:.2f} CU/hr"
+            lines.append(f"  [跨账号预警] 非当前账号 {ob.get('label') or ob['email']} 实例数 {count}，消耗速率 {rate}")
+    if any(a.get("usage_known") is False or a.get("inventory_known") is False
+           for a in (snap.get("accounts") or {}).get("items", [])):
+        lines.append("部分账号状态未确认，仍可能有实例计费。")
     if snap.get("notice"):
         lines.append(f"提示: {snap['notice']}")
     return "\n".join(lines)
@@ -1193,6 +1210,10 @@ def _do_console_job(args: dict[str, Any]) -> dict[str, Any]:
                 "gate": bg_exc.gate,
                 "error": str(bg_exc),
             }
+    if action == "enqueue":
+        return job_manager.enqueue(str(args.get("job_id") or ""), str(args.get("code") or ""))
+    if action == "dequeue":
+        return job_manager.dequeue(str(args.get("job_id") or ""), str(args.get("item_id") or ""))
     if action == "poll":
         return job_manager.get_job_view(str(args.get("job_id") or ""))
     if action == "interrupt":
@@ -1225,7 +1246,7 @@ def _dispatch_web_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             endpoint,
             account=acc,
             guarded=True,
-            force=bool(args.get("force", False)),
+            force=args.get("force") is True,
         )
         _invalidate_accounts_cache()
         return {"ok": True, **res, "snapshot": collect_snapshot()}
@@ -1523,22 +1544,27 @@ async def stop_colab_runtime(
             guarded=guarded,
             force=force,
         )
-        _invalidate_accounts_cache()
-        cloud, _, _ = await asyncio.to_thread(collect_cloud_and_accounts, False, account, False)
-        usage = cloud.get("usage") or {}
-        out = {
-            "ok": True,
-            **res,
-            "balance": usage.get("balance"),
-            "burn_rate_hourly": usage.get("burn_rate_hourly", 0.0),
-        }
-        names = ", ".join(f"{x['hardware']}({x['endpoint']})" for x in (res.get("stopped") or [])) or "无"
-        return _ok_result(
-            f"已释放实例: {names} | 最新余额: {usage.get('balance')} CU | 当前消耗速率: {usage.get('burn_rate_hourly', 0.0):.2f} CU/hr",
-            out,
-        )
     except Exception as exc:
         return _err_result(f"释放实例失败：{exc}")
+
+    _invalidate_accounts_cache()
+    # The stop is complete. A failed follow-up read must not turn it into a failed stop.
+    try:
+        cloud, _, _ = await asyncio.to_thread(
+            collect_cloud_and_accounts, False, res.get("account_id") or account, False
+        )
+        usage = cloud.get("usage") or {}
+    except Exception:
+        usage = {}
+    rate = _cu_number(usage.get("burn_rate_hourly")) if usage.get("usage_known", True) else None
+    balance = _cu_number(usage.get("balance"))
+    rate_text = f"{rate:.2f} CU/hr" if rate is not None else "未知，请复核计费状态"
+    balance_text = f"{balance:.2f} CU" if balance is not None else "未知"
+    names = ", ".join(f"{x['hardware']}({x['endpoint']})" for x in (res.get("stopped") or [])) or "无"
+    return _ok_result(
+        f"已释放实例: {names} | 最新余额: {balance_text} | 当前消耗速率: {rate_text}",
+        {"ok": True, **res, "balance": balance, "burn_rate_hourly": rate, "usage_known": rate is not None},
+    )
 
 
 @mcp.tool(
@@ -2106,11 +2132,11 @@ async def app_colab_auth(
 @mcp.tool(
     name="app_console_job",
     title="异步流式控制台任务",
-    description="工作台内部工具：启动、轮询或中断本地/云端流式代码执行任务。",
+    description="工作台内部工具：启动、排队、移除待执行步骤、轮询或中断本地/云端流式代码执行任务。",
     meta=APP_ONLY_META,
 )
 async def app_console_job(
-    action: Literal["start", "poll", "interrupt", "active", "dismiss"],
+    action: Literal["start", "poll", "interrupt", "active", "dismiss", "enqueue", "dequeue"],
     code: str = "",
     job_id: str = "",
     target: str = "colab",
@@ -2124,6 +2150,7 @@ async def app_console_job(
     pull_artifacts: Optional[list[str]] = None,
     local_artifact_dir: str = "",
     account: str = "",
+    item_id: str = "",
 ) -> types.CallToolResult:
     try:
         res = await asyncio.to_thread(
@@ -2132,6 +2159,7 @@ async def app_console_job(
                 "action": action,
                 "code": code,
                 "job_id": job_id,
+                "item_id": item_id,
                 "target": target,
                 "session": session,
                 "accelerator": accelerator,

@@ -723,6 +723,7 @@ def _probe_python_executable(path: Path) -> dict[str, Any]:
     try:
         res = subprocess.run(
             [resolved_str, "-c", _PROBE_SNIPPET],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5.0,
@@ -1036,10 +1037,13 @@ class LocalKernelSession:
 
         work_dir = (cwd or "").strip() or os.getcwd()
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        # stdin belongs to the desktop shutdown pipe or the MCP transport.
+        # Inheriting its blocking read can deadlock interpreter startup on Windows.
         proc = subprocess.Popen(
             [python_exe, "-u", str(script_path)],
             cwd=work_dir,
             env=run_env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1202,10 +1206,13 @@ class LocalKernelSession:
         include_image_preview: bool = True,
         output_hook: Optional[Callable[[dict[str, Any]], None]] = None,
         image_prefix: str = "local_fig",
+        kernel_guard: Optional[Callable[[Any], None]] = None,
     ) -> dict[str, Any]:
         started = time.perf_counter()
         with self._exec_lock:
             port, token = self.ensure_started(python_exe, cwd=cwd)
+            if kernel_guard:
+                kernel_guard(self._proc)
             stdout_chunks: list[str] = []
             stderr_chunks: list[str] = []
             display_parts: list[str] = []
@@ -1472,6 +1479,7 @@ def probe_local_gpu(timeout: float = 5.0, cwd: str = "", python_bin: str = "") -
                 "--query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,driver_version,power.draw,power.limit",
                 "--format=csv,noheader,nounits",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -1498,6 +1506,7 @@ def probe_local_gpu(timeout: float = 5.0, cwd: str = "", python_bin: str = "") -
                 "--query-compute-apps=pid,process_name,used_memory",
                 "--format=csv,noheader,nounits",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -1581,6 +1590,7 @@ def _execute_local_python_stateless(
             cmd,
             cwd=work_dir,
             env=run_env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1697,6 +1707,7 @@ def execute_local_python(
     on_proc_started: Optional[Callable[[subprocess.Popen[str]], None]] = None,
     stateful: bool = True,
     session: str = "local",
+    kernel_guard: Optional[Callable[[Any], None]] = None,
 ) -> dict[str, Any]:
     """Run Python code/script locally using the smart-discovered Python and optional stateful kernel."""
     if not code and not file_path:
@@ -1720,8 +1731,11 @@ def execute_local_python(
                 save_images_dir=save_images_dir,
                 include_image_preview=include_image_preview,
                 output_hook=output_hook,
+                kernel_guard=kernel_guard,
             )
         except Exception as exc:
+            if kernel_guard:
+                raise  # Never replay an ambiguous interactive submission.
             logger.warning("Stateful local kernel unavailable, falling back to subprocess: %s", exc)
 
     return _execute_local_python_stateless(
@@ -1898,6 +1912,7 @@ def execute_local_shell(
         shell_cmd,
         cwd=work_dir,
         env=run_env,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

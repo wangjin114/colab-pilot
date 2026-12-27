@@ -433,7 +433,7 @@ export function renderOverviewTab(snap: Snapshot, ui: OverviewUiState): string {
 
   const usage = cloud.usage;
   const balText = usage?.balance != null ? `${usage.balance.toFixed(2)}` : "--";
-  const burn = usage?.burn_rate_hourly;
+  const burn = usage?.usage_known === false ? null : usage?.burn_rate_hourly;
   const exp = cloud.expiring;
   const pm = cloud.pricing_meta;
 
@@ -771,9 +771,9 @@ export function renderOverviewTab(snap: Snapshot, ui: OverviewUiState): string {
     <div class="empty-runtime">
       <div class="empty-runtime-main">
         ${ICONS.server}
-        <span>当前账号没有运行中的云端实例</span>
+        <span>${cloud.usage?.inventory_known === false ? "无法确认当前实例列表，仍可能计费" : "当前账号没有运行中的云端实例"}</span>
       </div>
-      <span style="font-size:12.5px;">计费已停止 · 桌面端关窗后转入后台托盘继续守护</span>
+      <span style="font-size:12.5px;">请以账号实际扣费为准 · 关闭窗口后托盘继续守护</span>
     </div>
   `;
 

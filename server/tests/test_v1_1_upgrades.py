@@ -533,7 +533,7 @@ def test_cross_account_pool_joint_router_and_hardened_web_bridge_and_updates(iso
     settings_mod.update_settings(lambda s: s["preferences"].update(auto_check_updates=False))
     upd_info = updates.collect_update_info(settings_mod.load_settings(), force_check=False)
     assert upd_info["configured"] is True
-    assert upd_info["current_version"] == "1.1.1"
+    assert upd_info["current_version"] == "1.3.0"
 
 
 def test_watchdog_uncertain_or_new_activity_never_stops(isolated_env):

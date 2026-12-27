@@ -106,7 +106,7 @@ export function renderOtherAccountsBurnBanner(snap: Snapshot, ui: AccountsUiStat
         <div class="banner banner-danger">
           <div class="banner-body">
             ${ICONS.alert}
-            <span><strong>跨账号算力消耗提醒：</strong>账号 <span class="mono">${esc(disp)}</span> 有 ${b.assignments_count} 台实例（${esc(hws)}）运行中，速率 <strong>${b.burn_rate.toFixed(2)} CU/h</strong></span>
+            <span><strong>跨账号算力消耗提醒：</strong>账号 <span class="mono">${esc(disp)}</span> ${b.inventory_known === false ? "实例数未知" : `有 ${b.assignments_count} 台实例（${esc(hws)}）`}，速率 <strong>${b.usage_known === false ? "未知" : b.burn_rate.toFixed(2) + " CU/h"}</strong></span>
           </div>
           <div class="flex-row">
             <button class="btn btn-sm" data-action="switch-account" data-account="${esc(b.account_id)}">${ICONS.user}<span>切换查看</span></button>
@@ -138,7 +138,7 @@ export function renderAccountDrawer(snap: Snapshot, ui: AccountsUiState): string
             const isEditing = ui.editingAccount === acc.account_id;
             const isConfirmDel = ui.confirmRemoveAccount === acc.account_id;
             const bal = acc.balance != null ? `${acc.balance.toFixed(2)} CU` : "--";
-            const burn = `${(acc.burn_rate || 0).toFixed(2)} CU/h`;
+            const burn = acc.usage_known === false ? "未知" : `${(acc.burn_rate || 0).toFixed(2)} CU/h`;
             const expTxt =
               acc.expiring_units != null && acc.expiring_days != null
                 ? ` · 近到期 ${acc.expiring_units} CU (${acc.expiring_days}天)`
@@ -156,7 +156,7 @@ export function renderAccountDrawer(snap: Snapshot, ui: AccountsUiState): string
                     <div style="font-size:12.5px;margin-top:6px;color:var(--text-secondary);">
                       余额 <strong style="color:var(--text);">${bal}</strong> · 速率 <span style="color:${
                         (acc.burn_rate || 0) > 0 ? "var(--accent)" : "var(--local)"
-                      };">${burn}</span> · 活跃 ${acc.assignments_count ?? 0} 台${esc(expTxt)}
+                      };">${burn}</span> · 活跃 ${acc.inventory_known === false ? "未知" : (acc.assignments_count ?? 0) + " 台"}${esc(expTxt)}
                     </div>
                   </div>
                   <div class="flex-row">

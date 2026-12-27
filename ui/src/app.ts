@@ -13,6 +13,7 @@ import {
   renderConsoleTab,
   type ConsoleUiState,
 } from "./views/console.js";
+import { renderMetrics } from "./views/progress.js";
 import { renderOverviewTab, type OverviewUiState } from "./views/overview.js";
 import { renderRouterTab, type RouterUiState } from "./views/router.js";
 import {
@@ -21,13 +22,18 @@ import {
   type SettingsUiState,
 } from "./views/settings.js";
 
+import { fleetUncertain, renderFleet, type FleetFilter } from "./views/fleet.js";
+
+let fleetFilter: FleetFilter = "all";
 const transport = new WorkbenchTransport();
 
-let activeTab: "overview" | "router" | "console" = "overview";
+let activeTab: "overview" | "fleet" | "router" | "console" = "overview";
 let snapshot: Snapshot | null = null;
 let hasRenderedSnapshot = false;
 let loading = true;
 let refreshing = false;
+let refreshFailed = false;
+let refreshId = 0;
 let toast: { msg: string; error: boolean } | null = null;
 let toastTimer: number | null = null;
 let pollTimer: number | null = null;
@@ -109,6 +115,9 @@ const consoleUi: ConsoleUiState = {
   pullArtifacts: "",
   confirmed: false,
   jobId: null,
+  job: null,
+  queueBusy: false,
+  reconnecting: false,
   jobStatus: null,
   elapsedSec: 0,
   interrupting: false,
@@ -252,6 +261,8 @@ function publishGuardState() {
     (snapshot?.cloud.usage?.burn_rate_hourly || 0) +
     otherBurn.reduce((acc, item) => acc + (item.burn_rate || 0), 0);
   (window as any).__CPILOT_GUARD_STATE__ = {
+    uncertain: refreshFailed || !snapshot || fleetUncertain(snapshot),
+    checkedAt: snapshot ? Date.parse(snapshot.timestamp) : 0,
     activeVms,
     burnRate: Number(burnRate.toFixed(2)),
     jobRunning: isConsoleJobRunning(),
@@ -285,9 +296,11 @@ function syncRecoverableConsoleJob(snap: Snapshot) {
   const recJob = snap.active_console_job;
   if (!recJob || !recJob.job_id) return;
 
+  if (isConsoleJobRunning()) return;
   if (!recJob.finished) {
     if (consoleUi.jobId !== recJob.job_id) {
       const wasDetached = lastAttachedJobId !== recJob.job_id;
+      consoleUi.job = recJob;
       consoleUi.jobId = recJob.job_id;
       lastAttachedJobId = recJob.job_id;
       consoleUi.jobStatus = recJob.status;
@@ -308,6 +321,7 @@ function syncRecoverableConsoleJob(snap: Snapshot) {
 
   if (!consoleUi.jobId && !consoleUi.execution && lastAttachedJobId !== recJob.job_id) {
     lastAttachedJobId = recJob.job_id;
+    consoleUi.job = recJob;
     consoleUi.jobId = recJob.job_id;
     consoleUi.jobStatus = recJob.status;
     consoleUi.elapsedSec = recJob.elapsed_seconds || 0;
@@ -350,6 +364,7 @@ function applySnapshot(snap: Snapshot) {
   ) {
     accountsUi.confirmOtherStop = null;
   }
+  refreshFailed = false;
   snapshot = snap;
   if (snap.notice) showToast(snap.notice);
   const active = snap.cloud.assignments || [];
@@ -382,6 +397,8 @@ async function refreshNow(
   } = {}
 ) {
   if (refreshing && opts.silent) return;
+  const request = ++refreshId;
+  const previous = snapshot;
   refreshing = true;
   if (opts.refreshPricing) overviewUi.refreshingPricing = true;
   if (opts.allAccounts) accountsUi.scanningAll = true;
@@ -395,12 +412,20 @@ async function refreshNow(
       check_update: Boolean(opts.checkUpdate),
       all_accounts: Boolean(opts.allAccounts),
     });
+    // Ignore stale reads that predate an account switch, a stop or a newer refresh.
+    if (request !== refreshId || previous !== snapshot) return;
     if (res && res.local && res.cloud) {
       applySnapshot(res as Snapshot);
+    } else {
+      throw new Error("未收到完整的状态数据");
     }
   } catch (err: any) {
+    if (request !== refreshId || previous !== snapshot) return;
+    refreshFailed = true;
+    publishGuardState();
     if (!opts.silent) showToast(err?.message || "状态刷新失败", true);
   } finally {
+    if (request !== refreshId) return;
     refreshing = false;
     loading = false;
     overviewUi.refreshingPricing = false;
@@ -510,7 +535,34 @@ function parseEnvText(raw: string): Record<string, string> | undefined {
   return Object.keys(out).length ? out : undefined;
 }
 
+async function changeQueue(itemId?: string) {
+  const jobId = consoleUi.jobId;
+  if (!jobId || consoleUi.queueBusy || !isConsoleJobRunning()) return;
+  captureInputs();
+  const code = consoleUi.code;
+  if (!itemId && !code.trim()) return showToast("请先输入要追加的代码", true);
+  consoleUi.queueBusy = true;
+  render();
+  try {
+    await transport.callTool("app_console_job", itemId
+      ? { action: "dequeue", job_id: jobId, item_id: itemId }
+      : { action: "enqueue", job_id: jobId, code });
+    if (jobId !== consoleUi.jobId) return;
+    showToast(itemId ? "已移除待执行步骤" : "已加入当前会话的执行队列");
+  } catch (err: any) {
+    showToast(err?.message || "未确认队列变化，请核对任务状态", true);
+  } finally {
+    consoleUi.queueBusy = false;
+    if (jobId === consoleUi.jobId && isConsoleJobRunning()) scheduleJobPoll(0);
+    render();
+  }
+}
+
 async function startConsoleRun() {
+  if (isConsoleJobRunning()) {
+    showToast("已有任务执行中，请用「追加到当前会话」排队");
+    return;
+  }
   captureInputs();
   if (!consoleUi.code.trim()) {
     showToast("请先输入要执行的代码", true);
@@ -529,6 +581,9 @@ async function startConsoleRun() {
     accelerator = consoleUi.target.slice("auto:".length);
   }
 
+  consoleUi.jobId = null;
+  consoleUi.job = null;
+  consoleUi.reconnecting = false;
   consoleUi.jobStatus = "starting";
   consoleUi.elapsedSec = 0;
   consoleUi.interrupting = false;
@@ -566,6 +621,7 @@ async function startConsoleRun() {
       render();
       return;
     }
+    consoleUi.job = res;
     consoleUi.jobId = res.job_id;
     lastAttachedJobId = res.job_id;
     consoleUi.jobStatus = res.status;
@@ -585,6 +641,8 @@ function patchStreamingConsoleDom(): boolean {
   const statusLbl = document.getElementById("console-status-label");
   if (!outEl || !statusLbl) return false;
 
+  const metrics = document.getElementById("console-metrics");
+  if (metrics) metrics.innerHTML = renderMetrics(consoleUi.execution);
   const nextText = buildCombinedConsoleText(consoleUi.execution);
   const hasCopyBtn = Boolean(document.querySelector('[data-action="copy-output"]'));
   if (nextText && !hasCopyBtn) {
@@ -616,7 +674,10 @@ function patchStreamingConsoleDom(): boolean {
   return true;
 }
 
-function scheduleJobPoll() {
+let pollGeneration = 0;
+function scheduleJobPoll(delay = 420) {
+  const generation = ++pollGeneration;
+  const jobId = consoleUi.jobId;
   if (jobPollTimer !== null) window.clearTimeout(jobPollTimer);
   if (!consoleUi.jobId) return;
   jobPollTimer = window.setTimeout(async () => {
@@ -627,8 +688,14 @@ function scheduleJobPoll() {
         : 0;
       const view = await transport.callTool("app_console_job", {
         action: "poll",
-        job_id: consoleUi.jobId,
+        job_id: jobId,
       });
+      if (jobId !== consoleUi.jobId || generation !== pollGeneration) return;
+      const prior = consoleUi.job;
+      const changed = consoleUi.reconnecting || prior?.step !== view.step || prior?.status !== view.status
+        || prior?.skipped !== view.skipped || JSON.stringify(prior?.queue) !== JSON.stringify(view.queue);
+      consoleUi.reconnecting = false;
+      consoleUi.job = view;
       consoleUi.jobStatus = view.status;
       consoleUi.elapsedSec = view.elapsed_seconds || 0;
       consoleUi.execution = view.execution;
@@ -644,7 +711,7 @@ function scheduleJobPoll() {
         : 0;
 
       if (!view.finished) {
-        if (nextImgCount === prevImgCount && patchStreamingConsoleDom()) {
+        if (!changed && nextImgCount === prevImgCount && patchStreamingConsoleDom()) {
           // Updated live output & scroll in-place without disturbing focus or drafts
         } else {
           render({ autoScrollOutput: true });
@@ -663,12 +730,19 @@ function scheduleJobPoll() {
         void refreshNow({ silent: true });
       }
     } catch (err: any) {
-      consoleUi.jobStatus = "error";
-      publishGuardState();
-      showToast(err?.message || "轮询任务状态失败", true);
+      if (jobId !== consoleUi.jobId || generation !== pollGeneration) return;
+      if (String(err?.message).includes("未找到控制台任务")) {
+        consoleUi.jobStatus = "interrupted";
+        consoleUi.interrupting = false;
+        consoleUi.reconnecting = false;
+        showToast("服务未找到此任务，请核对实例状态。未重新提交代码。", true);
+      } else {
+        consoleUi.reconnecting = true;
+        scheduleJobPoll(Math.min(8000, Math.max(1000, delay * 2)));
+      }
       render();
     }
-  }, 420);
+  }, delay);
 }
 
 async function refreshRemoteFiles(newPath?: string) {
@@ -801,6 +875,7 @@ function render(opts: { autoScrollOutput?: boolean } = {}) {
 
   let mainBody = "";
   if (activeTab === "overview") mainBody = renderOverviewTab(snapshot, overviewUi);
+  else if (activeTab === "fleet") mainBody = renderFleet(snapshot, accountsUi, fleetFilter);
   else if (activeTab === "router") mainBody = renderRouterTab(snapshot, routerUi);
   else mainBody = renderConsoleTab(snapshot, consoleUi);
 
@@ -820,6 +895,10 @@ function render(opts: { autoScrollOutput?: boolean } = {}) {
             ${ICONS.server}
             <span>算力总览</span>
             <span class="tab-badge ${activeCount > 0 ? "has-active" : ""}">${activeCount}</span>
+          </button>
+          <button class="tab-btn ${activeTab === "fleet" ? "active" : ""}" data-action="go-tab" data-tab="fleet">
+            ${ICONS.cloud}
+            <span>算力中心</span>
           </button>
           <button class="tab-btn ${activeTab === "router" ? "active" : ""}" data-action="go-tab" data-tab="router">
             ${ICONS.compass}
@@ -851,7 +930,8 @@ function render(opts: { autoScrollOutput?: boolean } = {}) {
         </div>
       </header>
 
-      ${renderOtherAccountsBurnBanner(snapshot, accountsUi)}
+      ${activeTab === "fleet" ? "" : renderOtherAccountsBurnBanner(snapshot, accountsUi)}
+      ${refreshFailed ? '<div class="banner banner-warn" role="status">刷新失败，当前显示上一次的结果。请重试并核对计费状态。</div>' : ""}
       ${renderAlertsBar(snapshot)}
 
       <main>${mainBody}</main>
@@ -1053,7 +1133,12 @@ document.addEventListener("click", async (ev) => {
       // Ignore storage failures in private webview mode
     }
     render();
+  } else if (action === "fleet-filter") {
+    fleetFilter = btn.dataset.filter as FleetFilter;
+    accountsUi.confirmOtherStop = null;
+    render();
   } else if (action === "go-tab") {
+    accountsUi.confirmOtherStop = null;
     activeTab = (btn.dataset.tab as any) || "overview";
     render();
   } else if (action === "open-account-drawer") {
@@ -1189,6 +1274,7 @@ document.addEventListener("click", async (ev) => {
       overviewUi.confirmStopForce = false;
       accountsUi.confirmOtherStop = null;
       if (res.snapshot) applySnapshot(res.snapshot);
+      if (activeTab === "fleet" && btn.dataset.tab === "overview") activeTab = "overview";
       showToast(`已切换至账号 ${res.label || res.email}`);
     } catch (err: any) {
       showToast(err?.message || "切换账号失败", true);
@@ -1217,7 +1303,8 @@ document.addEventListener("click", async (ev) => {
       !acc ||
       !ep ||
       accountsUi.confirmOtherStop?.account !== acc ||
-      accountsUi.confirmOtherStop?.endpoint !== ep
+      accountsUi.confirmOtherStop?.endpoint !== ep ||
+      accountsUi.confirmOtherStop?.force !== force
     ) {
       return;
     }
@@ -1234,7 +1321,7 @@ document.addEventListener("click", async (ev) => {
       });
       if (res.snapshot) applySnapshot(res.snapshot);
       else await refreshNow({ allAccounts: true, silent: true });
-      showToast(`已释放账号 ${acc} 的实例 ${ep}`);
+      showToast(`已请求释放账号 ${acc} 的实例 ${ep}，请复核计费速率`);
     } catch (err: any) {
       const msg = String(err?.message || "跨账号停机失败");
       if (!force && (msg.includes("执行任务") || msg.includes("强制停机"))) {
@@ -1406,7 +1493,7 @@ document.addEventListener("click", async (ev) => {
     const ep = btn.dataset.endpoint;
     const acc = btn.dataset.account || snapshot?.cloud.account_id || "";
     const force = btn.dataset.force === "1";
-    if (!ep || !acc || ep !== overviewUi.confirmStopEndpoint) return;
+    if (!ep || !acc || acc !== snapshot?.cloud.account_id || ep !== overviewUi.confirmStopEndpoint || force !== overviewUi.confirmStopForce) return;
     overviewUi.confirmStopEndpoint = null;
     overviewUi.confirmStopForce = false;
     overviewUi.stoppingEndpoints[ep] = true;
@@ -1420,7 +1507,7 @@ document.addEventListener("click", async (ev) => {
       });
       if (res.snapshot) applySnapshot(res.snapshot);
       else await refreshNow({ silent: true });
-      showToast(`已停机释放实例 ${ep}，计费已停止`);
+      showToast(`已请求释放实例 ${ep}，请复核计费速率`);
     } catch (err: any) {
       const msg = String(err?.message || "停机失败");
       if (!force && (msg.includes("执行任务") || msg.includes("强制停机"))) {
@@ -1578,11 +1665,16 @@ document.addEventListener("click", async (ev) => {
     consoleUi.execution = null;
     consoleUi.jobStatus = null;
     consoleUi.jobId = null;
+    consoleUi.job = null;
     consoleUi.recoveredNotice = null;
     if (oldId) {
       void transport.callTool("app_console_job", { action: "dismiss", job_id: oldId }).catch(() => {});
     }
     render();
+  } else if (action === "con-enqueue") {
+    await changeQueue();
+  } else if (action === "con-dequeue" && btn.dataset.item) {
+    await changeQueue(btn.dataset.item);
   } else if (action === "con-run") {
     await startConsoleRun();
   } else if (action === "con-interrupt" && consoleUi.jobId) {
@@ -1593,7 +1685,7 @@ document.addEventListener("click", async (ev) => {
         action: "interrupt",
         job_id: consoleUi.jobId,
       });
-      showToast("已发送中断信号，内核已加载变量与模型将保留");
+      showToast("已请求中断，后续步骤将不再执行");
     } catch (err: any) {
       consoleUi.interrupting = false;
       showToast(err?.message || "中断失败", true);

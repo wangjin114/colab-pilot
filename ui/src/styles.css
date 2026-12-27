@@ -1628,7 +1628,7 @@ input[type="range"].range-slider::-webkit-slider-thumb:hover {
 .mt-12 { margin-top: 14px; }
 
 /* Responsive Layout (Tablet & Antigravity Narrow Side Pane) */
-@media (max-width: 960px) {
+@media (max-width: 1080px) {
   .topbar {
     grid-template-columns: 1fr auto;
     row-gap: 10px;
@@ -1669,3 +1669,63 @@ input[type="range"].range-slider::-webkit-slider-thumb:hover {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Multi-account capacity and billing */
+.fleet { display: grid; gap: 14px; grid-template-columns: minmax(0,1fr); }
+.fleet-head, .fleet-vm { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.fleet-head { justify-content: space-between; }
+.fleet-head h2 { font-size: 18px; margin: 0; }
+.fleet small { color: var(--muted); display: block; font-size: 12px; line-height: 1.65; }
+.fleet-warn { color: var(--cloud); }
+.fleet-totals, .fleet-grid { display: grid; align-items: center; gap: 16px; font-variant-numeric: tabular-nums; }
+.fleet-totals { grid-template-columns: repeat(3,minmax(0,1fr)); background: linear-gradient(105deg, var(--accent-soft), transparent 60%), var(--surface); }
+.fleet-totals > div + div { padding-left: 20px; border-left: 1px solid var(--border); }
+.fleet-totals strong { font-size: clamp(18px, 2.6vw, 29px); letter-spacing: -.04em; }
+.fleet-totals > div:nth-child(2) strong { color: var(--accent); }
+.fleet-account { display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; overflow-wrap: anywhere; }
+.fleet .panel + .panel { margin-top: 0; }
+.fleet-grid { grid-template-columns: minmax(0,2fr) 1.35fr 1fr 1fr auto; }
+.fleet-vm { padding-top: 12px; border-top: 1px solid var(--border); }
+.fleet-vm > div { margin-left: auto; }
+.fleet .btn { max-width: 100%; white-space: normal; }
+@media (max-width: 800px) {
+  .fleet-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+  .fleet-grid > div:first-child { grid-column: 1 / -1; }
+  .fleet-totals { gap: 8px; overflow-wrap: anywhere; }
+  .fleet-totals > div + div { padding-left: 8px; }
+}
+@media (max-width: 520px) {
+  .tabs .tab-badge { display: none; }
+  .tab-btn { padding: 6px 2px; }
+  .fleet-totals strong { display: block; }
+  .fleet-totals.panel { padding: 12px; }
+  .fleet-vm > div { margin-left: 0; }
+}
+
+.console-config { min-width: 0; padding: 0; margin: 0; border: 0; }
+.step-list {
+  margin-top: 14px;
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+.step-list small { font-size: 12px; }
+.step-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.step-row strong, .step-row button { flex-shrink: 0; }
+.step-row.current { color: var(--accent); }
+.step-list summary { cursor: pointer; color: var(--text-secondary); }
+.step-list details, .step-row:not(:first-child) { font: 12px/1.6 var(--mono); }
+.training { padding: 12px 14px; border-bottom: 1px solid var(--border); }
+.epoch-line { display: flex; align-items: center; gap: 12px; font: 12px var(--mono); }
+.epoch-line progress { flex: 1; min-width: 0; height: 6px; accent-color: var(--accent); }
+.metrics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(112px, 100%), 1fr)); gap: 8px; }
+.epoch-line + .metrics-grid:not(:empty) { margin-top: 10px; }
+.metric-cell { background: var(--surface-2); border-radius: var(--radius-sm); padding: 9px 12px; }
+.metric-cell span { font-size: 12px; color: var(--text-secondary); }
+.metric-cell strong { display: block; font: 600 16px/1.8 var(--mono); overflow-wrap: anywhere; }
+.metric-cell svg { display: block; height: 26px; width: 100%; color: var(--info); }
+.metric-cell:nth-child(even) svg { color: var(--tpu); }
